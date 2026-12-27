@@ -38,7 +38,9 @@ struct FileLink: View {
 
     var body: some View {
         if file.isDirectory {
-            NavigationLink { BrowserView(path: file.path, title: file.name) } label: { FileRow(file: file) }
+            if let server = Server.find(file.server) {
+                NavigationLink { BrowserView(server: server, path: file.path, title: file.name) } label: { FileRow(file: file) }
+            }
         } else {
             Button { opener.open(file) } label: { FileRow(file: file) }
         }
@@ -53,7 +55,7 @@ struct HomeView: View {
         List {
             ForEach(favorites.files) { file in
                 FileLink(file: file)
-                    .swipeActions { Button("Retirer", role: .destructive) { favorites.remove(file.path) } }
+                    .swipeActions { Button("Retirer", role: .destructive) { favorites.remove(file) } }
             }
             .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
         }
@@ -73,6 +75,7 @@ enum SortOrder: String, CaseIterable {
 }
 
 struct BrowserView: View {
+    let server: Server
     let path: String
     let title: String
     @EnvironmentObject var favorites: Favorites
@@ -170,7 +173,7 @@ struct BrowserView: View {
         }
         .alert("Supprimer ?", isPresented: $deleting.isPresent(), presenting: deleting) { file in
             Button("Supprimer", role: .destructive) {
-                act { try await $0.delete(file) } then: { favorites.remove(file.path) }
+                act { try await $0.delete(file) } then: { favorites.remove(file) }
             }
             Button("Annuler", role: .cancel) {}
         } message: { file in
@@ -181,7 +184,7 @@ struct BrowserView: View {
         } message: { Text(error ?? "") }
         .sheet(item: $moving) { file in
             NavigationStack {
-                FolderPicker(path: "", title: "Déplacer vers", cancel: { moving = nil }) { destination in
+                FolderPicker(server: server, path: "", title: "Déplacer vers", cancel: { moving = nil }) { destination in
                     moving = nil
                     let target = joinPath(destination, file.name)
                     if target != file.path { move(file, to: target) }
@@ -204,19 +207,25 @@ struct BrowserView: View {
     }
 
     private func move(_ file: RemoteFile, to target: String) {
-        act { try await $0.rename(file.path, to: target) } then: { favorites.move(file.path, to: target) }
+        act { try await $0.rename(file.path, to: target) } then: { favorites.move(file, to: target) }
     }
 
     private func load() async {
+        // Affichage immédiat de la dernière liste connue, puis mise à jour.
+        if files.isEmpty, let cached = ListingCache.load(server.id, path) {
+            folder = cached.folder
+            files = cached.files
+        }
         busy = true
         defer { busy = false }
         do {
-            let result = try await FTPSession.use { session -> (String, [RemoteFile]) in
-                let current = try await session.directory(path)
-                return (current, try await session.list(current))
-            }
-            folder = result.0
-            files = result.1
+            // Tâche séparée : quitter l’écran ne coupe pas la connexion réutilisable.
+            let listing = try await Task { try await Listing.fetch(server, path) }.value
+            folder = listing.folder
+            files = listing.files
+            ListingCache.save(listing, server.id, path)
+            let subfolders = listing.files.filter { $0.isDirectory && !$0.isLink }
+            await Prefetcher.shared.load(subfolders.map { (server, $0.path) })
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -226,7 +235,7 @@ struct BrowserView: View {
         Task {
             busy = true
             do {
-                try await FTPSession.use { try await work($0) }
+                try await FTPSession.use(server) { try await work($0) }
                 then()
             } catch {
                 self.error = error.localizedDescription
@@ -237,6 +246,7 @@ struct BrowserView: View {
 }
 
 struct FolderPicker: View {
+    let server: Server
     let path: String
     let title: String
     let cancel: () -> Void
@@ -250,7 +260,7 @@ struct FolderPicker: View {
             if let error { Text(error).foregroundStyle(.red) }
             ForEach(folders) { folder in
                 NavigationLink {
-                    FolderPicker(path: folder.path, title: folder.name, cancel: cancel, choose: choose)
+                    FolderPicker(server: server, path: folder.path, title: folder.name, cancel: cancel, choose: choose)
                 } label: { FileRow(file: folder) }
             }
         }
@@ -261,12 +271,9 @@ struct FolderPicker: View {
         }
         .task {
             do {
-                let result = try await FTPSession.use { session -> (String, [RemoteFile]) in
-                    let here = try await session.directory(path)
-                    return (here, try await session.list(here))
-                }
-                current = result.0
-                folders = result.1.filter(\.isDirectory)
+                let listing = try await Listing.fetch(server, path)
+                current = listing.folder
+                folders = listing.files.filter(\.isDirectory)
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
@@ -275,33 +282,10 @@ struct FolderPicker: View {
 }
 
 struct SettingsView: View {
-    @AppStorage("host") private var host = ""
-    @AppStorage("port") private var port = "21"
-    @AppStorage("user") private var user = ""
     @AppStorage("window") private var window = 5
-    @State private var password = Keychain.password
-    @State private var status = ""
 
     var body: some View {
         Form {
-            Section {
-                TextField("Adresse (ex. ftp.exemple.com)", text: $host).keyboardType(.URL)
-                TextField("Port", text: $port).keyboardType(.numberPad)
-                TextField("Identifiant", text: $user)
-                SecureField("Mot de passe", text: $password)
-                    .onChange(of: password) { _, value in Keychain.password = value }
-                Button("Tester la connexion") {
-                    status = "Connexion…"
-                    Task {
-                        do {
-                            try await FTPSession.use { _ in }
-                            status = "Connexion réussie."
-                        } catch { status = error.localizedDescription }
-                    }
-                }
-            } header: { Text("Serveur FTP") } footer: {
-                Text(status.isEmpty ? "Le FTP simple n’est pas chiffré : évite les Wi-Fi publics." : status)
-            }
             Section {
                 LabeledContent("Minutes d’avance") {
                     TextField("5", value: $window, format: .number)
@@ -312,8 +296,6 @@ struct SettingsView: View {
                 Text("Limite ce qui est téléchargé devant la position de lecture. Avec 0, tout le reste du fichier est téléchargé.")
             }
         }
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
         .scrollDismissesKeyboard(.immediately)
         .onChange(of: window) { _, value in if value < 0 { window = 0 } }
         .navigationTitle("Réglages")

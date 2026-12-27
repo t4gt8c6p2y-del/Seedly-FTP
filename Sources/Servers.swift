@@ -1,0 +1,295 @@
+import SwiftUI
+import CryptoKit
+
+struct Server: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var name = ""
+    var host = ""
+    var port: UInt16 = 21
+    var user = ""
+    var title: String { name.isEmpty ? host : name }
+    var password: String { Keychain.read(id.uuidString) }
+
+    static var all: [Server] {
+        let data = UserDefaults.standard.data(forKey: "servers") ?? Data()
+        return (try? JSONDecoder().decode([Server].self, from: data)) ?? []
+    }
+    static func find(_ id: UUID?) -> Server? { all.first { $0.id == id } }
+
+    /// Reprend le serveur et les favoris de la première version.
+    static func migrate() {
+        let d = UserDefaults.standard
+        let host = (d.string(forKey: "host") ?? "").trimmingCharacters(in: .whitespaces)
+        guard d.data(forKey: "servers") == nil, !host.isEmpty else { return }
+        let server = Server(name: "Ma seedbox", host: host,
+                            port: UInt16(d.string(forKey: "port") ?? "") ?? 21,
+                            user: d.string(forKey: "user") ?? "")
+        Keychain.write(Keychain.read("ftp"), server.id.uuidString)
+        d.set(try? JSONEncoder().encode([server]), forKey: "servers")
+        if let data = d.data(forKey: "favorites"),
+           var favorites = try? JSONDecoder().decode([RemoteFile].self, from: data) {
+            for i in favorites.indices { favorites[i].server = server.id }
+            d.set(try? JSONEncoder().encode(favorites), forKey: "favorites")
+        }
+    }
+}
+
+@MainActor
+final class ServerStore: ObservableObject {
+    @Published var servers = Server.all {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(servers), forKey: "servers") }
+    }
+    func save(_ server: Server, password: String) {
+        Keychain.write(password, server.id.uuidString)
+        if let i = servers.firstIndex(where: { $0.id == server.id }) { servers[i] = server }
+        else { servers.append(server) }
+        forget(server)
+    }
+    func delete(_ server: Server) {
+        servers.removeAll { $0.id == server.id }
+        Keychain.write("", server.id.uuidString)
+        forget(server)
+    }
+    private func forget(_ server: Server) {
+        ListingCache.clear(server.id)
+        Task { await FTPPool.shared.drop(server.id) }
+    }
+}
+
+/// Garde les connexions ouvertes pour ne pas se reconnecter à chaque dossier.
+actor FTPPool {
+    static let shared = FTPPool()
+    private var idle: [UUID: [(session: FTPSession, since: Date)]] = [:]
+
+    func borrow(_ server: Server) async throws -> FTPSession {
+        while let entry = idle[server.id]?.popLast() {
+            let age = -entry.since.timeIntervalSinceNow
+            if age < 10 { return entry.session }
+            if age < 60, (try? await entry.session.run("NOOP", [2])) != nil { return entry.session }
+            entry.session.close()
+        }
+        return try await FTPSession.open(server)
+    }
+
+    func give(_ session: FTPSession, _ id: UUID) {
+        if session.broken || (idle[id]?.count ?? 0) >= 2 { session.close(); return }
+        idle[id, default: []].append((session, Date()))
+    }
+
+    func drop(_ id: UUID) {
+        idle[id]?.forEach { $0.session.close() }
+        idle[id] = nil
+    }
+}
+
+struct Listing: Codable {
+    var folder: String
+    var files: [RemoteFile]
+
+    static func fetch(_ server: Server, _ path: String) async throws -> Listing {
+        try await FTPSession.use(server) { session in
+            let folder = try await session.directory(path)
+            return Listing(folder: folder, files: try await session.list(folder))
+        }
+    }
+}
+
+/// Dernières listes connues, en mémoire et sur le disque.
+@MainActor
+enum ListingCache {
+    private static var memory: [String: Listing] = [:]
+
+    private static func folder(_ id: UUID) -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("listings/" + id.uuidString)
+    }
+    private static func url(_ id: UUID, _ path: String) -> URL {
+        let hash = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder(id).appendingPathComponent(hash + ".json")
+    }
+
+    static func load(_ id: UUID, _ path: String) -> Listing? {
+        let file = url(id, path)
+        if let listing = memory[file.path] { return listing }
+        guard let data = try? Data(contentsOf: file),
+              let listing = try? JSONDecoder().decode(Listing.self, from: data) else { return nil }
+        memory[file.path] = listing
+        return listing
+    }
+
+    static func save(_ listing: Listing, _ id: UUID, _ path: String) {
+        try? FileManager.default.createDirectory(at: folder(id), withIntermediateDirectories: true)
+        let data = try? JSONEncoder().encode(listing)
+        for key in Set([path, listing.folder]) {
+            let file = url(id, key)
+            memory[file.path] = listing
+            try? data?.write(to: file)
+        }
+    }
+
+    static func clear(_ id: UUID) {
+        memory = memory.filter { !$0.key.contains(id.uuidString) }
+        try? FileManager.default.removeItem(at: folder(id))
+    }
+}
+
+/// Charge à l’avance les sous-dossiers, un par un, sur une seule connexion.
+actor Prefetcher {
+    static let shared = Prefetcher()
+    private var queue: [(Server, String)] = []
+    private var running = false
+    private var done: [String: Date] = [:]
+
+    func load(_ folders: [(Server, String)]) {
+        queue = Array(folders.prefix(30))
+        guard !running else { return }
+        running = true
+        Task { await work() }
+    }
+
+    private func work() async {
+        var failures = 0
+        while !queue.isEmpty && failures < 3 {
+            let (server, path) = queue.removeFirst()
+            let key = server.id.uuidString + path
+            if let date = done[key], date.timeIntervalSinceNow > -120 { continue }
+            do {
+                let listing = try await Listing.fetch(server, path)
+                await ListingCache.save(listing, server.id, path)
+                done[key] = Date()
+                failures = 0
+            } catch {
+                failures += 1
+            }
+        }
+        running = false
+    }
+}
+
+struct ServersView: View {
+    @EnvironmentObject var store: ServerStore
+    @EnvironmentObject var favorites: Favorites
+    @State private var editing: Server?
+    @State private var deleting: Server?
+
+    var body: some View {
+        List {
+            ForEach(store.servers) { server in row(server) }
+        }
+        .overlay {
+            if store.servers.isEmpty { ContentUnavailableView("Aucun serveur", systemImage: "server.rack") }
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button { editing = Server() } label: {
+                Label("Ajouter un serveur", systemImage: "plus").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .padding()
+        }
+        .navigationTitle("Fichiers")
+        .sheet(item: $editing) { ServerEditor(server: $0) }
+        .alert("Supprimer ce serveur ?", isPresented: $deleting.isPresent(), presenting: deleting) { server in
+            Button("Supprimer", role: .destructive) {
+                favorites.removeAll(of: server.id)
+                store.delete(server)
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { server in
+            Text("« \(server.title) » et ses favoris seront retirés de l’application. Aucun fichier n’est effacé.")
+        }
+    }
+
+    private func row(_ server: Server) -> some View {
+        NavigationLink {
+            BrowserView(server: server, path: "", title: server.title)
+        } label: {
+            Label {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(server.title)
+                    Text(server.host).font(.caption).foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "server.rack")
+            }
+            .padding(.vertical, 4)
+        }
+        .swipeActions(allowsFullSwipe: false) {
+            Button("Supprimer") { deleting = server }.tint(.red)
+            Button("Modifier") { editing = server }.tint(.indigo)
+        }
+        .contextMenu {
+            Button { editing = server } label: { Label("Modifier", systemImage: "pencil") }
+            Button(role: .destructive) { deleting = server } label: { Label("Supprimer", systemImage: "trash") }
+        }
+    }
+}
+
+struct ServerEditor: View {
+    @EnvironmentObject var store: ServerStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var server: Server
+    @State private var port: String
+    @State private var password: String
+    @State private var status = ""
+
+    init(server: Server) {
+        _server = State(initialValue: server)
+        _port = State(initialValue: String(server.port))
+        _password = State(initialValue: server.password)
+    }
+
+    private var candidate: Server {
+        var s = server
+        s.host = s.host.trimmingCharacters(in: .whitespaces)
+        s.port = UInt16(port) ?? 21
+        return s
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Nom") { TextField("Ex. Ma seedbox", text: $server.name) }
+                Section("Connexion FTP") {
+                    TextField("Adresse", text: $server.host).keyboardType(.URL)
+                    TextField("Port", text: $port).keyboardType(.numberPad)
+                    TextField("Identifiant", text: $server.user)
+                    SecureField("Mot de passe", text: $password)
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Section {
+                    Button("Tester la connexion") { test() }
+                } footer: {
+                    Text(status.isEmpty ? "Le FTP simple n’est pas chiffré : évite les Wi-Fi publics." : status)
+                }
+            }
+            .navigationTitle("Serveur")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annuler") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Enregistrer") {
+                        store.save(candidate, password: password)
+                        dismiss()
+                    }
+                    .disabled(candidate.host.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func test() {
+        status = "Connexion…"
+        let target = candidate, secret = password
+        Task {
+            do {
+                let session = try await FTPSession.open(target, password: secret)
+                session.close()
+                status = "Connexion réussie."
+            } catch {
+                status = error.localizedDescription
+            }
+        }
+    }
+}

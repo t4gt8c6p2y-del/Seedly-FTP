@@ -3,26 +3,24 @@ import QuickLook
 import Security
 
 enum Keychain {
-    private static var query: [String: Any] {
+    private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "fr.perso.seedbox",
-         kSecAttrAccount as String: "ftp"]
+         kSecAttrAccount as String: account]
     }
-    static var password: String {
-        get {
-            var q = query
-            q[kSecReturnData as String] = true
-            var result: AnyObject?
-            guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-                  let data = result as? Data else { return "" }
-            return String(decoding: data, as: UTF8.self)
-        }
-        set {
-            SecItemDelete(query as CFDictionary)
-            var q = query
-            q[kSecValueData as String] = Data(newValue.utf8)
-            SecItemAdd(q as CFDictionary, nil)
-        }
+    static func read(_ account: String) -> String {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        var result: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+    static func write(_ value: String, _ account: String) {
+        SecItemDelete(query(account) as CFDictionary)
+        var q = query(account)
+        q[kSecValueData as String] = Data(value.utf8)
+        SecItemAdd(q as CFDictionary, nil)
     }
 }
 
@@ -32,20 +30,23 @@ final class Favorites: ObservableObject {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(files), forKey: "favorites") }
     }
     init() {
+        Server.migrate()
         let data = UserDefaults.standard.data(forKey: "favorites") ?? Data()
         files = (try? JSONDecoder().decode([RemoteFile].self, from: data)) ?? []
     }
-    func contains(_ file: RemoteFile) -> Bool { files.contains { $0.path == file.path } }
+    func contains(_ file: RemoteFile) -> Bool { files.contains { $0.id == file.id } }
     func toggle(_ file: RemoteFile) {
-        if contains(file) { remove(file.path) } else { files.append(file) }
+        if contains(file) { remove(file) } else { files.append(file) }
     }
-    func remove(_ path: String) {
-        files.removeAll { $0.path == path || $0.path.hasPrefix(path + "/") }
+    func remove(_ file: RemoteFile) {
+        files.removeAll { $0.server == file.server && ($0.path == file.path || $0.path.hasPrefix(file.path + "/")) }
     }
-    func move(_ old: String, to new: String) {
-        files = files.map { file in
-            var f = file
-            if f.path == old || f.path.hasPrefix(old + "/") {
+    func removeAll(of server: UUID) { files.removeAll { $0.server == server } }
+    func move(_ file: RemoteFile, to new: String) {
+        let old = file.path
+        files = files.map { item in
+            var f = item
+            if f.server == file.server && (f.path == old || f.path.hasPrefix(old + "/")) {
                 f.path = new + f.path.dropFirst(old.count)
                 f.name = (f.path as NSString).lastPathComponent
             }
@@ -112,7 +113,8 @@ final class Opener: ObservableObject {
 
     private nonisolated static func download(_ file: RemoteFile, to url: URL,
                                              report: @escaping @Sendable (Double) -> Void) async throws {
-        try await FTPSession.use { session in
+        guard let server = Server.find(file.server) else { throw FTPError("Ce serveur n’existe plus.") }
+        try await FTPSession.use(server) { session in
             var shown = 0.0
             try await session.download(file, to: url) { bytes in
                 let value = file.size > 0 ? Double(bytes) / Double(file.size) : 0
@@ -142,6 +144,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct SeedboxApp: App {
     @StateObject private var favorites = Favorites()
     @StateObject private var opener = Opener()
+    @StateObject private var store = ServerStore()
 
     init() {
         // Nettoie les fichiers temporaires de la session précédente.
@@ -155,6 +158,7 @@ struct SeedboxApp: App {
             RootView()
                 .environmentObject(favorites)
                 .environmentObject(opener)
+                .environmentObject(store)
                 .tint(.indigo)
         }
     }
@@ -167,12 +171,14 @@ struct RootView: View {
         TabView {
             NavigationStack { HomeView() }
                 .tabItem { Label("Accueil", systemImage: "star.fill") }
-            NavigationStack { BrowserView(path: "", title: "Fichiers") }
+            NavigationStack { ServersView() }
                 .tabItem { Label("Fichiers", systemImage: "folder.fill") }
             NavigationStack { SettingsView() }
                 .tabItem { Label("Réglages", systemImage: "gearshape.fill") }
         }
         .fullScreenCover(item: $opener.video) { PlayerScreen(file: $0) }
+        // Précharge la racine de chaque serveur dès le lancement.
+        .task { await Prefetcher.shared.load(Server.all.map { ($0, "") }) }
         .quickLookPreview($opener.preview)
         .sheet(item: $opener.share) { ShareSheet(url: $0.url) }
         .overlay {

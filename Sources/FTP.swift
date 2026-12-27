@@ -14,24 +14,14 @@ struct RemoteFile: Identifiable, Codable, Hashable {
     var size: Int64
     var date: Date?
     var isLink = false
-    var id: String { path }
+    var server: UUID?
+    var id: String { (server?.uuidString ?? "") + path }
     var ext: String { (name as NSString).pathExtension.lowercased() }
     var parent: String { (path as NSString).deletingLastPathComponent }
 }
 
 func joinPath(_ directory: String, _ name: String) -> String {
     directory.hasSuffix("/") ? directory + name : directory + "/" + name
-}
-
-struct Server {
-    var host: String, port: UInt16, user: String, password: String
-    static var current: Server {
-        let d = UserDefaults.standard
-        return Server(host: (d.string(forKey: "host") ?? "").trimmingCharacters(in: .whitespaces),
-                      port: UInt16(d.string(forKey: "port") ?? "") ?? 21,
-                      user: d.string(forKey: "user") ?? "",
-                      password: Keychain.password)
-    }
 }
 
 /// Drapeau partagé entre les rappels d’une connexion.
@@ -99,23 +89,28 @@ final class Socket {
 
 final class FTPSession {
     private let control: Socket
-    private let host: String
+    private let server: Server
     private var buffer = Data()
+    private var mlsd: Bool?
+    private var home: String?
+    private var usesEPSV = true
+    /// Vrai si la session ne doit plus être réutilisée.
+    var broken = false
 
-    private init(host: String, port: UInt16) {
-        self.host = host
-        control = Socket(host: host, port: port)
+    private init(_ server: Server) {
+        self.server = server
+        control = Socket(host: server.host, port: server.port)
     }
 
-    static func open(_ server: Server) async throws -> FTPSession {
-        guard !server.host.isEmpty, server.port > 0 else { throw FTPError("Renseigne ton serveur dans les réglages.") }
-        let s = FTPSession(host: server.host, port: server.port)
+    static func open(_ server: Server, password: String? = nil) async throws -> FTPSession {
+        guard !server.host.isEmpty, server.port > 0 else { throw FTPError("Adresse du serveur manquante.") }
+        let s = FTPSession(server)
         do {
             try await s.control.connect()
             try await s.expect([2])
             let user = server.user.isEmpty ? "anonymous" : server.user
             let answer = try await s.run("USER \(user)", [230, 331])
-            if answer.hasPrefix("331") { try await s.run("PASS \(server.password)", [2]) }
+            if answer.hasPrefix("331") { try await s.run("PASS \(password ?? server.password)", [2]) }
             _ = try? await s.run("OPTS UTF8 ON", [2])
             try await s.run("TYPE I", [2])
             return s
@@ -125,11 +120,17 @@ final class FTPSession {
         }
     }
 
-    /// Ouvre une session, exécute l'action, puis ferme.
-    static func use<T>(_ body: (FTPSession) async throws -> T) async throws -> T {
-        let s = try await open(Server.current)
-        defer { s.close() }
-        return try await body(s)
+    /// Emprunte une connexion déjà ouverte : pas de nouvelle authentification.
+    static func use<T>(_ server: Server, _ body: (FTPSession) async throws -> T) async throws -> T {
+        let s = try await FTPPool.shared.borrow(server)
+        do {
+            let value = try await body(s)
+            await FTPPool.shared.give(s, server.id)
+            return value
+        } catch {
+            s.close()
+            throw error
+        }
     }
 
     func close() { control.close() }
@@ -186,10 +187,16 @@ final class FTPSession {
     }
 
     func openTransfer(_ command: String, offset: Int64 = 0) async throws -> Socket {
+        var found: UInt16?
+        if usesEPSV {
+            if let reply = try? await run("EPSV", [229]) {
+                found = reply.components(separatedBy: "|").dropFirst(3).first.flatMap { UInt16($0) }
+            }
+            usesEPSV = found != nil
+        }
         let port: UInt16
-        if let reply = try? await run("EPSV", [229]),
-           let p = reply.components(separatedBy: "|").dropFirst(3).first.flatMap({ UInt16($0) }) {
-            port = p
+        if let found {
+            port = found
         } else {
             let reply = try await run("PASV", [227])
             let numbers = reply.dropFirst(4).split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
@@ -199,7 +206,7 @@ final class FTPSession {
             port = p
         }
         // On garde l'adresse du serveur : celle renvoyée par PASV est souvent une IP interne.
-        let data = Socket(host: host, port: port)
+        let data = Socket(host: server.host, port: port)
         do {
             try await data.connect()
             if offset > 0 { try await run("REST \(offset)", [350]) }
@@ -214,24 +221,42 @@ final class FTPSession {
     /// Un chemin vide désigne le dossier de connexion.
     func directory(_ requested: String) async throws -> String {
         if !requested.isEmpty { return requested }
+        if let home { return home }
         let parts = try await run("PWD", [257]).components(separatedBy: "\"")
-        return parts.count > 1 ? parts[1] : "/"
+        let found = parts.count > 1 ? parts[1] : "/"
+        home = found
+        return found
     }
 
     func list(_ requested: String) async throws -> [RemoteFile] {
         let path = try await directory(requested)
         try await run("CWD \(path)", [2])
-        let mlsd = try await supportsMLSD()
-        let data = try await openTransfer(mlsd ? "MLSD" : "LIST")
+        if mlsd == nil { mlsd = try await supportsMLSD() }
+        let modern = mlsd == true
+        let data = try await openTransfer(modern ? "MLSD" : "LIST")
         defer { data.close() }
         var raw = Data()
         while let part = try await data.receive() { raw.append(part) }
         try await expect([2])
         let text = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) ?? ""
-        return text.components(separatedBy: .newlines).compactMap {
-            mlsd ? Self.parseMLSD($0, in: path) : Self.parseLIST($0, in: path)
+        return text.components(separatedBy: .newlines).compactMap { line -> RemoteFile? in
+            var file = modern ? Self.parseMLSD(line, in: path) : Self.parseLIST(line, in: path)
+            file?.server = server.id
+            return file
         }
     }
+
+    // Créer un DateFormatter par ligne ralentit beaucoup les gros dossiers.
+    private static func formatter(_ format: String, utc: Bool = false) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        if utc { f.timeZone = TimeZone(identifier: "UTC") }
+        f.dateFormat = format
+        return f
+    }
+    private static let mlsdDate = formatter("yyyyMMddHHmmss", utc: true)
+    private static let recentDate = formatter("MMM d HH:mm yyyy")
+    private static let oldDate = formatter("MMM d yyyy")
 
     private static func parseMLSD(_ line: String, in directory: String) -> RemoteFile? {
         guard let space = line.firstIndex(of: " ") else { return nil }
@@ -243,15 +268,11 @@ final class FTPSession {
         }
         let type = (facts["type"] ?? "file").lowercased()
         if type == "cdir" || type == "pdir" || name == "." || name == ".." { return nil }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(identifier: "UTC")
-        f.dateFormat = "yyyyMMddHHmmss"
         let link = type.contains("link")
         return RemoteFile(path: joinPath(directory, name), name: name,
                           isDirectory: type == "dir" || (link && (name as NSString).pathExtension.isEmpty),
                           size: Int64(facts["size"] ?? "") ?? 0,
-                          date: f.date(from: String((facts["modify"] ?? "").prefix(14))), isLink: link)
+                          date: mlsdDate.date(from: String((facts["modify"] ?? "").prefix(14))), isLink: link)
     }
 
     private static func parseLIST(_ line: String, in directory: String) -> RemoteFile? {
@@ -260,11 +281,9 @@ final class FTPSession {
         var name = p[8]
         if type == "l", let arrow = name.range(of: " -> ") { name = String(name[..<arrow.lowerBound]) }
         if name == "." || name == ".." { return nil }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
         let recent = p[7].contains(":")
         let year = Calendar.current.component(.year, from: Date())
-        f.dateFormat = recent ? "MMM d HH:mm yyyy" : "MMM d yyyy"
+        let f = recent ? recentDate : oldDate
         var date = f.date(from: "\(p[5]) \(p[6]) \(p[7])" + (recent ? " \(year)" : ""))
         if recent, let d = date, d > Date().addingTimeInterval(86400) {
             date = Calendar.current.date(byAdding: .year, value: -1, to: d)
@@ -287,7 +306,7 @@ final class FTPSession {
             progress(received)
         }
         if file.size > 0 && received < file.size { throw FTPError("Téléchargement incomplet.") }
-        _ = try? await expect([2])
+        if (try? await expect([2])) == nil { broken = true }
     }
 
     func upload(_ url: URL, to path: String) async throws {

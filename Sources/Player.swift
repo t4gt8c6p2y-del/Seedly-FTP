@@ -24,22 +24,23 @@ final class PlayerModel: ObservableObject {
 
     func start(_ file: RemoteFile) async {
         do {
-            key = "pos:" + Server.current.host + file.path
+            guard let server = Server.find(file.server) else { throw FTPError("Ce serveur n’existe plus.") }
+            key = "pos:" + server.host + file.path
             let saved = UserDefaults.standard.double(forKey: key)
             resume = saved > 0 ? saved : nil
             var size = file.size
             if size <= 0 {
-                let reply = try await FTPSession.use { try await $0.run("SIZE \(file.path)", [213]) }
+                let reply = try await FTPSession.use(server) { try await $0.run("SIZE \(file.path)", [213]) }
                 size = Int64(reply.dropFirst(4)) ?? 0
             }
             guard size > 0 else { throw FTPError("Fichier vide ou taille inconnue.") }
-            let cache = try StreamCache(server: Server.current, path: file.path, size: size)
-            let server = try StreamServer(cache: cache)
+            let cache = try StreamCache(server: server, path: file.path, size: size)
+            let proxy = try StreamServer(cache: cache)
             self.cache = cache
-            self.server = server
-            let url = try await server.start()
+            self.server = proxy
+            let url = try await proxy.start()
             await cache.start(minutes: UserDefaults.standard.object(forKey: "window") as? Int ?? 5)
-            subtitle = await findSubtitle(for: file)
+            subtitle = await findSubtitle(for: file, on: server)
             if closed { return stop() }
             try? AVAudioSession.sharedInstance().setCategory(.playback)
             try? AVAudioSession.sharedInstance().setActive(true)
@@ -60,17 +61,18 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    private func findSubtitle(for file: RemoteFile) async -> URL? {
+    private func findSubtitle(for file: RemoteFile, on server: Server) async -> URL? {
         do {
-            return try await FTPSession.use { session -> URL? in
-                let base = (file.name as NSString).deletingPathExtension
-                guard let sub = try await session.list(file.parent).first(where: {
-                    !$0.isDirectory && $0.name.hasPrefix(base) && ["srt", "ass", "ssa", "vtt"].contains($0.ext)
-                }) else { return nil }
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("sub." + sub.ext)
-                try await session.download(sub, to: url) { _ in }
-                return url
-            }
+            // La liste en cache évite une requête avant de lancer la vidéo.
+            var files = ListingCache.load(server.id, file.parent)?.files
+            if files == nil { files = try await FTPSession.use(server) { try await $0.list(file.parent) } }
+            let base = (file.name as NSString).deletingPathExtension
+            guard let sub = files?.first(where: {
+                !$0.isDirectory && $0.name.hasPrefix(base) && ["srt", "ass", "ssa", "vtt"].contains($0.ext)
+            }) else { return nil }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("sub." + sub.ext)
+            try await FTPSession.use(server) { try await $0.download(sub, to: url) { _ in } }
+            return url
         } catch {
             return nil
         }
