@@ -1,4 +1,4 @@
-name: Seedbox0
+name: Seedbox
 options:
   bundleIdPrefix: fr.perso
   projectFormat: xcode15_3
