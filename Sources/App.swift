@@ -67,6 +67,9 @@ struct LocalFile: Identifiable {
     var id: URL { url }
 }
 
+let mediaExtensions: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mpg", "mpeg",
+                                    "vob", "3gp", "ogv", "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma"]
+
 /// Ouvre un fichier : lecteur pour les médias, aperçu pour le reste.
 @MainActor
 final class Opener: ObservableObject {
@@ -77,16 +80,19 @@ final class Opener: ObservableObject {
     @Published var error: String?
     private var task: Task<Void, Never>?
 
-    private let media: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mpg", "mpeg", "vob", "3gp", "ogv",
-                                      "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma"]
     private let text: Set<String> = ["nfo", "log", "ini", "conf", "cfg", "srt", "ass", "ssa", "vtt", "md", "sfv", "yml", "yaml", "sh", "py"]
 
     func open(_ file: RemoteFile) {
-        if media.contains(file.ext) { video = file } else { fetch(file, export: false) }
+        if mediaExtensions.contains(file.ext) { video = file } else { fetch(file, export: false) }
     }
 
     func fetch(_ file: RemoteFile, export: Bool) {
         task?.cancel()
+        // Déjà sur l’appareil : rien à télécharger.
+        if let local = OfflineStore.shared.localURL(file), export || !text.contains(file.ext) {
+            if export { share = LocalFile(url: local) } else { preview = local }
+            return
+        }
         progress = 0
         task = Task {
             do {
@@ -94,9 +100,13 @@ final class Opener: ObservableObject {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let asText = !export && text.contains(file.ext)
                 let url = folder.appendingPathComponent(asText ? file.name + ".txt" : file.name)
-                try await Self.download(file, to: url) { value in
-                    Task { @MainActor [weak self] in
-                        if self?.progress != nil { self?.progress = value }
+                if let local = OfflineStore.shared.localURL(file) {
+                    try FileManager.default.copyItem(at: local, to: url)
+                } else {
+                    try await Self.download(file, to: url) { value in
+                        Task { @MainActor [weak self] in
+                            if self?.progress != nil { self?.progress = value }
+                        }
                     }
                 }
                 try Task.checkCancellation()
@@ -213,6 +223,7 @@ struct RootView: View {
         .task(id: phase) {
             guard phase == .active else { return }
             for server in Server.all { await FTPPool.shared.warm(server, .browse) }
+            OfflineStore.shared.sync()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 25_000_000_000)
                 if !Task.isCancelled { await FTPPool.shared.keepAlive() }

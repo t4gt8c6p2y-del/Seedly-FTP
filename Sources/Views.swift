@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct FileRow: View {
     let file: RemoteFile
     var showPath = false
+    @ObservedObject var offline = OfflineStore.shared
 
     // Couleur nil : celle choisie dans les réglages.
     private var icon: (String, Color?) {
@@ -15,6 +16,17 @@ struct FileRow: View {
         case "zip", "rar", "7z", "tar", "gz", "iso": return ("doc.zipper", .brown)
         case "srt", "ass", "vtt": return ("captions.bubble", .teal)
         default: return ("doc.text", .gray)
+        }
+    }
+
+    @ViewBuilder
+    private func status(_ pin: Pin) -> some View {
+        if offline.localURL(file) != nil || (file.isDirectory && pin.done && offline.progress[pin.id] == nil) {
+            Image(systemName: "arrow.down.circle.fill")
+        } else if offline.errors[pin.id] != nil {
+            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+        } else {
+            Text("\(Int((offline.progress[pin.id] ?? 0) * 100)) %").monospacedDigit()
         }
     }
 
@@ -32,6 +44,10 @@ struct FileRow: View {
                     Text(file.parent).font(.caption2).foregroundStyle(.tertiary)
                         .lineLimit(1).truncationMode(.middle)
                 }
+            }
+            if let pin = offline.pin(covering: file) {
+                Spacer()
+                status(pin).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -56,25 +72,59 @@ struct FileLink: View {
 
 struct HomeView: View {
     @EnvironmentObject var favorites: Favorites
-    @EnvironmentObject var opener: Opener
+    @ObservedObject var offline = OfflineStore.shared
     @AppStorage("showPath") private var showPath = false
 
     var body: some View {
         List {
-            ForEach(favorites.files) { file in
-                FileLink(file: file, showPath: showPath)
-                    .swipeActions { Button("Retirer", role: .destructive) { favorites.remove(file) } }
+            if !favorites.files.isEmpty {
+                Section("Favoris") {
+                    ForEach(favorites.files) { file in
+                        FileLink(file: file, showPath: showPath)
+                            .swipeActions { Button("Retirer", role: .destructive) { favorites.remove(file) } }
+                            .contextMenu { KeepToggle(file: file) }
+                    }
+                    .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
+                }
             }
-            .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
+            if !offline.pins.isEmpty {
+                Section("Sur l’appareil") {
+                    ForEach(offline.pins) { pin in
+                        VStack(alignment: .leading, spacing: 4) {
+                            FileLink(file: pin.file)
+                            if let message = offline.errors[pin.id] {
+                                Text(message).font(.caption2).foregroundStyle(.orange)
+                            }
+                        }
+                        .swipeActions(allowsFullSwipe: false) {
+                            Button("Retirer", role: .destructive) { offline.remove(pin.file) }
+                        }
+                        .contextMenu { KeepToggle(file: pin.file) }
+                    }
+                }
+            }
         }
         .overlay {
-            if favorites.files.isEmpty {
-                ContentUnavailableView("Aucun favori", systemImage: "star",
-                    description: Text("Dans Fichiers, glisse un élément vers la droite pour l’ajouter ici."))
+            if favorites.files.isEmpty && offline.pins.isEmpty {
+                ContentUnavailableView("Rien pour l’instant", systemImage: "star",
+                    description: Text("Dans Fichiers, glisse un élément vers la droite pour l’ajouter aux favoris."))
             }
         }
-        .navigationTitle("Favoris")
+        .navigationTitle("Accueil")
         .toolbar { if !favorites.files.isEmpty { EditButton() } }
+    }
+}
+
+/// « il y a » en secondes, minutes, heures…
+func ago(_ date: Date) -> String {
+    let s = max(0, Int(-date.timeIntervalSinceNow))
+    switch s {
+    case ..<60: return "\(s) s"
+    case ..<3600: return "\(s / 60) min"
+    case ..<86_400: return "\(s / 3600) h"
+    case ..<2_592_000: return "\(s / 86_400) j"
+    case ..<31_536_000: return "\(s / 2_592_000) mois"
+    default: return s < 63_072_000 ? "1 an" : "\(s / 31_536_000) ans"
     }
 }
 
@@ -139,6 +189,7 @@ struct BrowserView: View {
         if !file.isDirectory {
             Button { opener.fetch(file, export: true) } label: { Label("Télécharger", systemImage: "square.and.arrow.down") }
         }
+        KeepToggle(file: file)
         Button { newName = file.name; renaming = file } label: { Label("Renommer", systemImage: "pencil") }
         Button { moving = file } label: { Label("Déplacer", systemImage: "folder") }
         Button(role: .destructive) { deleting = file } label: { Label("Supprimer", systemImage: "trash") }
@@ -146,11 +197,20 @@ struct BrowserView: View {
 
     private var list: some View {
         let items = shown // un seul tri par mise à jour de l’écran
+        let latest = files.compactMap(\.date).max()
         return List {
             ForEach(items) { row($0) }
             if let seconds, !items.isEmpty {
-                Text("\(items.count) éléments · actualisé en \(String(format: "%.1f", seconds)) s")
-                    .font(.footnote).foregroundStyle(.secondary).listRowSeparator(.hidden)
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    HStack(spacing: 8) {
+                        Text("\(items.count) éléments · affiché en \(String(format: "%.1f", seconds)) s")
+                        Spacer(minLength: 0)
+                        if let latest { Text("dernière modification il y a \(ago(latest))") }
+                    }
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                .listRowSeparator(.hidden)
             }
         }
         .overlay {
@@ -230,22 +290,28 @@ struct BrowserView: View {
     }
 
     private func move(_ file: RemoteFile, to target: String) {
-        act { try await $0.rename(file.path, to: target) } then: { favorites.move(file, to: target) }
+        act { try await $0.rename(file.path, to: target) } then: {
+            favorites.move(file, to: target)
+            OfflineStore.shared.moved(file, to: target)
+        }
     }
 
     private func load() async {
         // Affichage immédiat de la dernière liste connue, puis mise à jour.
-        if files.isEmpty, let cached = ListingCache.load(server.id, path) {
+        let began = Date()
+        let first = files.isEmpty
+        if first, let cached = ListingCache.load(server.id, path) {
             folder = cached.folder
             files = cached.files
+            seconds = -began.timeIntervalSinceNow
         }
+        let fromCache = first && !files.isEmpty
         busy = true
         defer { busy = false }
         do {
             // Tâche séparée : quitter l’écran ne coupe pas la connexion réutilisable.
-            let began = Date()
             let listing = try await Task { try await Listing.fetch(server, path) }.value
-            seconds = -began.timeIntervalSinceNow
+            if first && !fromCache { seconds = -began.timeIntervalSinceNow }
             folder = listing.folder
             files = listing.files
             let subfolders = listing.files.filter {
@@ -253,7 +319,9 @@ struct BrowserView: View {
             }
             await Prefetcher.shared.load(subfolders.map { (server, $0.path) })
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            // Dossier conservé sur l’appareil : la liste enregistrée suffit hors ligne.
+            let offline = !files.isEmpty && OfflineStore.shared.covers(server.id, folder)
+            if !Task.isCancelled && !offline { self.error = error.localizedDescription }
         }
     }
 
@@ -312,6 +380,9 @@ struct SettingsView: View {
     @AppStorage("window") private var window = 5
     @AppStorage("accent") private var accent = "indigo"
     @AppStorage("showPath") private var showPath = false
+    @AppStorage("showBuffer") private var showBuffer = true
+
+    private var choices: [Int] { Set([0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, window]).sorted() }
 
     var body: some View {
         Form {
@@ -339,17 +410,14 @@ struct SettingsView: View {
                 Toggle("Afficher le chemin du dossier", isOn: $showPath)
             }
             Section {
-                LabeledContent("Minutes d’avance") {
-                    TextField("5", value: $window, format: .number)
-                        .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                Picker("Prétélécharger à l’avance", selection: $window) {
+                    ForEach(choices, id: \.self) { Text($0 == 0 ? "Sans limite" : "\($0) min").tag($0) }
                 }
-                Stepper(window <= 0 ? "Sans limite" : "\(window) min", value: $window, in: 0...600)
+                Toggle("Afficher le prétéléchargement", isOn: $showBuffer)
             } header: { Text("Lecture") } footer: {
-                Text("Limite ce qui est téléchargé devant la position de lecture. Avec 0, tout le reste du fichier est téléchargé.")
+                Text("Limite ce qui est téléchargé devant la position de lecture.")
             }
         }
-        .scrollDismissesKeyboard(.immediately)
-        .onChange(of: window) { _, value in if value < 0 { window = 0 } }
         .navigationTitle("Réglages")
     }
 }

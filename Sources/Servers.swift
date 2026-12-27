@@ -227,11 +227,12 @@ struct ServersView: View {
         .alert("Supprimer ce serveur ?", isPresented: $deleting.isPresent(), presenting: deleting) { server in
             Button("Supprimer", role: .destructive) {
                 favorites.removeAll(of: server.id)
+                OfflineStore.shared.removeAll(of: server.id)
                 store.delete(server)
             }
             Button("Annuler", role: .cancel) {}
         } message: { server in
-            Text("« \(server.title) » et ses favoris seront retirés de l’application. Aucun fichier n’est effacé.")
+            Text("« \(server.title) » et ses favoris seront retirés de l’application. Les copies conservées sur l’appareil seront supprimées, rien n’est effacé sur la seedbox.")
         }
     }
 

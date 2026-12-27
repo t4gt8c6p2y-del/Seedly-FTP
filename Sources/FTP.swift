@@ -102,6 +102,7 @@ final class FTPSession {
     private var buffer = Data()
     private var home = "/"
     private var usesEPSV = true
+    private var clockOffset: TimeInterval?
     /// Vrai si la session ne doit plus être réutilisée.
     var broken = false
 
@@ -238,9 +239,27 @@ final class FTPSession {
         if !raw.contains(where: { line in line.first.map { "d-l".contains($0) } ?? false }) {
             files = ((try? await lines("MLSD")) ?? []).compactMap { Self.parseMLSD($0, in: path) }
         }
+        // LIST donne l’heure du serveur, MDTM l’heure universelle : on mesure l’écart une fois.
+        let timed = { (date: Date) -> Bool in
+            let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+            return parts.hour != 0 || parts.minute != 0
+        }
+        if clockOffset == nil,
+           let sample = files.first(where: { !$0.isDirectory && !$0.isLink && $0.date.map(timed) == true }),
+           let listed = sample.date {
+            var offset: TimeInterval = 0
+            if let reply = try? await run("MDTM \(sample.path)", [213]),
+               let exact = Self.mlsdDate.date(from: String(reply.dropFirst(4).prefix(14))) {
+                let difference = (exact.timeIntervalSince(listed) / 900).rounded() * 900
+                if abs(difference) <= 50_400 { offset = difference }
+            }
+            clockOffset = offset
+        }
+        let offset = clockOffset ?? 0
         return files.map { file in
             var f = file
             f.server = server.id
+            if let date = f.date, timed(date) { f.date = date.addingTimeInterval(offset) }
             return f
         }
     }
@@ -304,13 +323,17 @@ final class FTPSession {
                           size: Int64(p[4]) ?? 0, date: date, isLink: type == "l")
     }
 
-    func download(_ file: RemoteFile, to url: URL, progress: (Int64) -> Void) async throws {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+    func download(_ file: RemoteFile, to url: URL, resume: Bool = false,
+                  progress: (Int64) -> Void) async throws {
+        let present = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let start = resume && present > 0 && present < file.size ? present : 0
+        if start == 0 { FileManager.default.createFile(atPath: url.path, contents: nil) }
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
-        let data = try await openTransfer("RETR \(file.path)")
+        try handle.seek(toOffset: UInt64(start))
+        let data = try await openTransfer("RETR \(file.path)", offset: start)
         defer { data.close() }
-        var received: Int64 = 0
+        var received = start
         while let part = try await data.receive() {
             try handle.write(contentsOf: part)
             received += Int64(part.count)
