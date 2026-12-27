@@ -7,6 +7,7 @@ struct Server: Codable, Identifiable, Hashable {
     var host = ""
     var port: UInt16 = 21
     var user = ""
+    var path: String?   // facultatif : les serveurs déjà enregistrés restent lisibles
     var title: String { name.isEmpty ? host : name }
     var password: String { Keychain.read(id.uuidString) }
 
@@ -61,6 +62,8 @@ actor FTPPool {
     static let shared = FTPPool()
     private var idle: [UUID: [(session: FTPSession, since: Date)]] = [:]
 
+    private var opening: Set<UUID> = []
+
     func borrow(_ server: Server) async throws -> FTPSession {
         while let entry = idle[server.id]?.popLast() {
             let age = -entry.since.timeIntervalSinceNow
@@ -69,6 +72,27 @@ actor FTPPool {
             entry.session.close()
         }
         return try await FTPSession.open(server)
+    }
+
+    /// Prépare une connexion à l’avance : l’identification est l’étape la plus lente.
+    func warm(_ server: Server) async {
+        let fresh = idle[server.id]?.contains { $0.since.timeIntervalSinceNow > -50 } ?? false
+        guard !fresh, !opening.contains(server.id) else { return }
+        opening.insert(server.id)
+        if let session = try? await FTPSession.open(server) { give(session, server.id) }
+        opening.remove(server.id)
+    }
+
+    /// Empêche le serveur de fermer les connexions en attente.
+    func keepAlive() async {
+        let waiting = idle
+        idle = [:]
+        for (id, entries) in waiting {
+            for entry in entries {
+                if (try? await entry.session.run("NOOP", [2])) != nil { give(entry.session, id) }
+                else { entry.session.close() }
+            }
+        }
     }
 
     func give(_ session: FTPSession, _ id: UUID) {
@@ -137,14 +161,15 @@ enum ListingCache {
 actor Prefetcher {
     static let shared = Prefetcher()
     private var queue: [(Server, String)] = []
-    private var running = false
+    private var workers = 0
     private var done: [String: Date] = [:]
 
     func load(_ folders: [(Server, String)]) {
-        queue = Array(folders.prefix(30))
-        guard !running else { return }
-        running = true
-        Task { await work() }
+        queue = Array(folders.prefix(80))
+        while workers < 2 {
+            workers += 1
+            Task { await work() }
+        }
     }
 
     private func work() async {
@@ -153,16 +178,17 @@ actor Prefetcher {
             let (server, path) = queue.removeFirst()
             let key = server.id.uuidString + path
             if let date = done[key], date.timeIntervalSinceNow > -120 { continue }
+            done[key] = Date()
             do {
                 let listing = try await Listing.fetch(server, path)
                 await ListingCache.save(listing, server.id, path)
-                done[key] = Date()
                 failures = 0
             } catch {
+                done[key] = nil
                 failures += 1
             }
         }
-        running = false
+        workers -= 1
     }
 }
 
@@ -179,14 +205,7 @@ struct ServersView: View {
         .overlay {
             if store.servers.isEmpty { ContentUnavailableView("Aucun serveur", systemImage: "server.rack") }
         }
-        .safeAreaInset(edge: .bottom) {
-            Button { editing = Server() } label: {
-                Label("Ajouter un serveur", systemImage: "plus").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .padding()
-        }
+        .safeAreaInset(edge: .bottom) { addButton.padding(.bottom, 12) }
         .navigationTitle("Fichiers")
         .sheet(item: $editing) { ServerEditor(server: $0) }
         .alert("Supprimer ce serveur ?", isPresented: $deleting.isPresent(), presenting: deleting) { server in
@@ -200,9 +219,28 @@ struct ServersView: View {
         }
     }
 
+    @ViewBuilder
+    private var addButton: some View {
+        let button = Button { editing = Server() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "plus.circle.fill").font(.title3)
+                Text("Ajouter un serveur").fontWeight(.semibold)
+            }
+            .padding(.horizontal, 10)
+        }
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+
+        if #available(iOS 26.0, *) {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent).shadow(radius: 8, y: 4)
+        }
+    }
+
     private func row(_ server: Server) -> some View {
         NavigationLink {
-            BrowserView(server: server, path: "", title: server.title)
+            BrowserView(server: server, path: server.path ?? "", title: server.title)
         } label: {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
@@ -216,7 +254,7 @@ struct ServersView: View {
         }
         .swipeActions(allowsFullSwipe: false) {
             Button("Supprimer") { deleting = server }.tint(.red)
-            Button("Modifier") { editing = server }.tint(.indigo)
+            Button("Modifier") { editing = server }.tint(.gray)
         }
         .contextMenu {
             Button { editing = server } label: { Label("Modifier", systemImage: "pencil") }
@@ -231,18 +269,22 @@ struct ServerEditor: View {
     @State private var server: Server
     @State private var port: String
     @State private var password: String
+    @State private var start: String
     @State private var status = ""
 
     init(server: Server) {
         _server = State(initialValue: server)
         _port = State(initialValue: String(server.port))
         _password = State(initialValue: server.password)
+        _start = State(initialValue: server.path ?? "")
     }
 
     private var candidate: Server {
         var s = server
         s.host = s.host.trimmingCharacters(in: .whitespaces)
         s.port = UInt16(port) ?? 21
+        let folder = start.trimmingCharacters(in: .whitespaces)
+        s.path = folder.isEmpty ? nil : folder
         return s
     }
 
@@ -255,6 +297,11 @@ struct ServerEditor: View {
                     TextField("Port", text: $port).keyboardType(.numberPad)
                     TextField("Identifiant", text: $server.user)
                     SecureField("Mot de passe", text: $password)
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Section("Dossier de départ") {
+                    TextField("Ex. /downloads (facultatif)", text: $start)
                 }
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -284,9 +331,14 @@ struct ServerEditor: View {
         let target = candidate, secret = password
         Task {
             do {
+                var clock = Date()
                 let session = try await FTPSession.open(target, password: secret)
-                session.close()
-                status = "Connexion réussie."
+                defer { session.close() }
+                let login = -clock.timeIntervalSinceNow
+                clock = Date()
+                _ = try await session.list(target.path ?? "")
+                let listing = -clock.timeIntervalSinceNow
+                status = String(format: "Réussi. Identification : %.1f s. Liste du dossier : %.1f s.", login, listing)
             } catch {
                 status = error.localizedDescription
             }

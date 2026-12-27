@@ -159,13 +159,30 @@ struct SeedboxApp: App {
                 .environmentObject(favorites)
                 .environmentObject(opener)
                 .environmentObject(store)
-                .tint(.indigo)
+        }
+    }
+}
+
+enum Accent: String, CaseIterable {
+    case indigo, blue, teal, green, orange, red, pink, purple
+    var color: Color {
+        switch self {
+        case .indigo: return .indigo
+        case .blue: return .blue
+        case .teal: return .teal
+        case .green: return .green
+        case .orange: return .orange
+        case .red: return .red
+        case .pink: return .pink
+        case .purple: return .purple
         }
     }
 }
 
 struct RootView: View {
     @EnvironmentObject var opener: Opener
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("accent") private var accent = Accent.indigo
 
     var body: some View {
         TabView {
@@ -178,7 +195,16 @@ struct RootView: View {
         }
         .fullScreenCover(item: $opener.video) { PlayerScreen(file: $0) }
         // Précharge la racine de chaque serveur dès le lancement.
-        .task { await Prefetcher.shared.load(Server.all.map { ($0, "") }) }
+        .task { await Prefetcher.shared.load(Server.all.map { ($0, $0.path ?? "") }) }
+        // Connexions prêtes au retour dans l’app, puis entretenues.
+        .task(id: phase) {
+            guard phase == .active else { return }
+            for server in Server.all { await FTPPool.shared.warm(server) }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                if !Task.isCancelled { await FTPPool.shared.keepAlive() }
+            }
+        }
         .quickLookPreview($opener.preview)
         .sheet(item: $opener.share) { ShareSheet(url: $0.url) }
         .overlay {
@@ -195,5 +221,6 @@ struct RootView: View {
         .alert("Erreur", isPresented: $opener.error.isPresent()) {
             Button("OK", role: .cancel) {}
         } message: { Text(opener.error ?? "") }
+        .tint(accent.color)
     }
 }

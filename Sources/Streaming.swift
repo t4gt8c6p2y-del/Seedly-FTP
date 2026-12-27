@@ -18,6 +18,9 @@ actor StreamCache {
     private var failure: Error?
     private var task: Task<Void, Never>?
     private var stopped = false
+    private var tailTask: Task<Void, Never>?
+    /// Premier bloc de la fin du fichier, tant qu’il se charge à part.
+    private var tailStart: Int?
     private var last: Int { Int((size - 1) / chunk) }
 
     static var folder: URL { FileManager.default.temporaryDirectory.appendingPathComponent("stream") }
@@ -34,12 +37,18 @@ actor StreamCache {
 
     func start(minutes: Int) {
         self.minutes = minutes
+        // Les lecteurs lisent souvent l’index en fin de fichier : on le charge en parallèle.
+        if last > 8 {
+            tailStart = last - 3
+            tailTask = Task { await loadTail(from: last - 3) }
+        }
         task = Task { await loop() }
     }
 
     func stop() {
         stopped = true
         task?.cancel()
+        tailTask?.cancel()
         try? handle.close()
         try? FileManager.default.removeItem(at: url)
     }
@@ -81,16 +90,25 @@ actor StreamCache {
         return Int(Int64(end) / chunk)
     }
 
+    /// Bloc attendu que la boucle principale doit aller chercher.
+    private var wanted: Int? {
+        if let d = demand, have.contains(d) { demand = nil }
+        if let d = demand, let t = tailStart, d >= t { return nil }
+        return demand
+    }
+
     private func next() -> Int? {
-        if let d = demand {
-            if !have.contains(d) { return d }
-            demand = nil
-        }
+        if let d = wanted { return d }
         let from = Int(playByte / chunk), to = limit
         guard from <= to, let i = (from...to).first(where: { !have.contains($0) }) else { return nil }
         // Petite marge pour ne pas se reconnecter à chaque bloc.
         let margin = to == last ? 0 : min(16, (to - from) / 4)
         return i <= to - margin ? i : nil
+    }
+
+    private func loadTail(from start: Int) async {
+        try? await fetch(from: start, isTail: true)
+        tailStart = nil
     }
 
     private func loop() async {
@@ -110,8 +128,11 @@ actor StreamCache {
         }
     }
 
-    private func fetch(from start: Int) async throws {
-        let session = try await FTPSession.open(server)
+    private func fetch(from start: Int, isTail: Bool = false) async throws {
+        // Connexion déjà authentifiée, puis une autre préparée pour le prochain saut.
+        let session = try await FTPPool.shared.borrow(server)
+        let spare = server
+        Task { await FTPPool.shared.warm(spare) }
         defer { session.close() }
         let data = try await session.openTransfer("RETR \(path)", offset: Int64(start) * chunk)
         defer { data.close() }
@@ -131,7 +152,8 @@ actor StreamCache {
                 if let d = demand, have.contains(d) { demand = nil }
                 i += 1
                 if i > last || have.contains(i) { return }
-                if let d = demand {
+                if isTail { continue }
+                if let d = wanted {
                     if d < i || d > i + 4 { return }
                 } else if i > limit {
                     return

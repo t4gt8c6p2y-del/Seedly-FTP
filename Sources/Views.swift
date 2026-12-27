@@ -4,8 +4,9 @@ import UniformTypeIdentifiers
 struct FileRow: View {
     let file: RemoteFile
 
-    private var icon: (String, Color) {
-        if file.isDirectory { return ("folder.fill", .indigo) }
+    // Couleur nil : celle choisie dans les réglages.
+    private var icon: (String, Color?) {
+        if file.isDirectory { return ("folder.fill", nil) }
         switch file.ext {
         case "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "wmv": return ("film", .pink)
         case "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav": return ("music.note", .orange)
@@ -18,7 +19,7 @@ struct FileRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: icon.0).font(.title2).foregroundStyle(icon.1).frame(width: 30)
+            Image(systemName: icon.0).font(.title2).foregroundStyle(icon.1.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.tint)).frame(width: 30)
             VStack(alignment: .leading, spacing: 3) {
                 Text(file.name).lineLimit(2).foregroundStyle(.primary)
                 HStack(spacing: 8) {
@@ -283,9 +284,24 @@ struct FolderPicker: View {
 
 struct SettingsView: View {
     @AppStorage("window") private var window = 5
+    @AppStorage("accent") private var accent = Accent.indigo
 
     var body: some View {
         Form {
+            Section("Couleur") {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 16) {
+                    ForEach(Accent.allCases, id: \.self) { item in
+                        Button { accent = item } label: {
+                            Circle().fill(item.color).frame(width: 36, height: 36)
+                                .overlay {
+                                    if accent == item { Image(systemName: "checkmark").bold().foregroundStyle(.white) }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 8)
+            }
             Section {
                 LabeledContent("Minutes d’avance") {
                     TextField("5", value: $window, format: .number)

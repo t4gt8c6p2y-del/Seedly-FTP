@@ -92,7 +92,7 @@ final class FTPSession {
     private let server: Server
     private var buffer = Data()
     private var mlsd: Bool?
-    private var home: String?
+    private var home = "/"
     private var usesEPSV = true
     /// Vrai si la session ne doit plus être réutilisée.
     var broken = false
@@ -113,6 +113,8 @@ final class FTPSession {
             if answer.hasPrefix("331") { try await s.run("PASS \(password ?? server.password)", [2]) }
             _ = try? await s.run("OPTS UTF8 ON", [2])
             try await s.run("TYPE I", [2])
+            let parts = try await s.run("PWD", [257]).components(separatedBy: "\"")
+            s.home = parts.count > 1 ? parts[1] : "/"
             return s
         } catch {
             s.close()
@@ -218,14 +220,10 @@ final class FTPSession {
         }
     }
 
-    /// Un chemin vide désigne le dossier de connexion.
+    /// Vide : dossier de connexion. Un chemin relatif part de ce dossier.
     func directory(_ requested: String) async throws -> String {
-        if !requested.isEmpty { return requested }
-        if let home { return home }
-        let parts = try await run("PWD", [257]).components(separatedBy: "\"")
-        let found = parts.count > 1 ? parts[1] : "/"
-        home = found
-        return found
+        if requested.isEmpty { return home }
+        return requested.hasPrefix("/") ? requested : joinPath(home, requested)
     }
 
     func list(_ requested: String) async throws -> [RemoteFile] {

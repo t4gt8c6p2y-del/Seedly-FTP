@@ -40,15 +40,20 @@ final class PlayerModel: ObservableObject {
             self.server = proxy
             let url = try await proxy.start()
             await cache.start(minutes: UserDefaults.standard.object(forKey: "window") as? Int ?? 5)
-            subtitle = await findSubtitle(for: file, on: server)
             if closed { return stop() }
             try? AVAudioSession.sharedInstance().setCategory(.playback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let media = VLCMedia(url: url)
             self.media = media
             player.drawable = surface
+            self.media?.addOption(":network-caching=400")
             player.media = media
             player.play()
+            // Les sous-titres sont cherchés sans retarder la vidéo.
+            Task { [weak self] in
+                let found = await self?.findSubtitle(for: file, on: server)
+                self?.subtitle = found
+            }
             UIApplication.shared.isIdleTimerDisabled = true
             ticker = Task { [weak self] in
                 while !Task.isCancelled {
