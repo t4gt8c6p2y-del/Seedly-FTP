@@ -60,49 +60,57 @@ final class ServerStore: ObservableObject {
 /// Garde les connexions ouvertes pour ne pas se reconnecter à chaque dossier.
 actor FTPPool {
     static let shared = FTPPool()
-    private var idle: [UUID: [(session: FTPSession, since: Date)]] = [:]
 
-    private var opening: Set<UUID> = []
+    /// La navigation a sa propre connexion : le préchargement et les transferts ne la prennent pas.
+    enum Lane { case browse, background }
+    private struct Key: Hashable { let server: UUID; let lane: Lane }
+    private var idle: [Key: [(session: FTPSession, since: Date)]] = [:]
+    private var opening: Set<Key> = []
 
-    func borrow(_ server: Server) async throws -> FTPSession {
-        while let entry = idle[server.id]?.popLast() {
+    func borrow(_ server: Server, _ lane: Lane) async throws -> FTPSession {
+        let key = Key(server: server.id, lane: lane)
+        while let entry = idle[key]?.popLast() {
             let age = -entry.since.timeIntervalSinceNow
             if age < 10 { return entry.session }
-            if age < 60, (try? await entry.session.run("NOOP", [2])) != nil { return entry.session }
+            if age < 60, await entry.session.ping() { return entry.session }
             entry.session.close()
         }
         return try await FTPSession.open(server)
     }
 
-    /// Prépare une connexion à l’avance : l’identification est l’étape la plus lente.
-    func warm(_ server: Server) async {
-        let fresh = idle[server.id]?.contains { $0.since.timeIntervalSinceNow > -50 } ?? false
-        guard !fresh, !opening.contains(server.id) else { return }
-        opening.insert(server.id)
-        if let session = try? await FTPSession.open(server) { give(session, server.id) }
-        opening.remove(server.id)
+    /// Prépare une connexion à l’avance : l’identification est une étape lente.
+    func warm(_ server: Server, _ lane: Lane) async {
+        let key = Key(server: server.id, lane: lane)
+        let fresh = idle[key]?.contains { $0.since.timeIntervalSinceNow > -50 } ?? false
+        guard !fresh, !opening.contains(key) else { return }
+        opening.insert(key)
+        if let session = try? await FTPSession.open(server) { give(session, server.id, lane) }
+        opening.remove(key)
     }
 
     /// Empêche le serveur de fermer les connexions en attente.
     func keepAlive() async {
         let waiting = idle
         idle = [:]
-        for (id, entries) in waiting {
+        for (key, entries) in waiting {
             for entry in entries {
-                if (try? await entry.session.run("NOOP", [2])) != nil { give(entry.session, id) }
+                if await entry.session.ping() { give(entry.session, key.server, key.lane) }
                 else { entry.session.close() }
             }
         }
     }
 
-    func give(_ session: FTPSession, _ id: UUID) {
-        if session.broken || (idle[id]?.count ?? 0) >= 2 { session.close(); return }
-        idle[id, default: []].append((session, Date()))
+    func give(_ session: FTPSession, _ id: UUID, _ lane: Lane) {
+        let key = Key(server: id, lane: lane)
+        if session.broken || (idle[key]?.count ?? 0) >= 2 { session.close(); return }
+        idle[key, default: []].append((session, Date()))
     }
 
     func drop(_ id: UUID) {
-        idle[id]?.forEach { $0.session.close() }
-        idle[id] = nil
+        for key in idle.keys where key.server == id {
+            idle[key]?.forEach { $0.session.close() }
+            idle[key] = nil
+        }
     }
 }
 
@@ -110,18 +118,28 @@ struct Listing: Codable {
     var folder: String
     var files: [RemoteFile]
 
-    static func fetch(_ server: Server, _ path: String) async throws -> Listing {
-        try await FTPSession.use(server) { session in
+    static func fetch(_ server: Server, _ path: String, lane: FTPPool.Lane = .browse) async throws -> Listing {
+        let listing = try await FTPSession.use(server, lane: lane) { session -> Listing in
             let folder = try await session.directory(path)
             return Listing(folder: folder, files: try await session.list(folder))
         }
+        // Les dossiers préchargés restent sur le disque, pas en mémoire vive.
+        ListingCache.save(listing, server.id, path, inMemory: lane == .browse)
+        return listing
     }
 }
 
-/// Dernières listes connues, en mémoire et sur le disque.
-@MainActor
+/// Dernières listes connues : sur le disque, et les plus utiles en mémoire.
 enum ListingCache {
-    private static var memory: [String: Listing] = [:]
+    private final class Box {
+        let listing: Listing
+        init(_ listing: Listing) { self.listing = listing }
+    }
+    private static let memory: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 20
+        return cache
+    }()
 
     private static func folder(_ id: UUID) -> URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -134,42 +152,42 @@ enum ListingCache {
 
     static func load(_ id: UUID, _ path: String) -> Listing? {
         let file = url(id, path)
-        if let listing = memory[file.path] { return listing }
+        if let box = memory.object(forKey: file.path as NSString) { return box.listing }
         guard let data = try? Data(contentsOf: file),
               let listing = try? JSONDecoder().decode(Listing.self, from: data) else { return nil }
-        memory[file.path] = listing
+        memory.setObject(Box(listing), forKey: file.path as NSString)
         return listing
     }
 
-    static func save(_ listing: Listing, _ id: UUID, _ path: String) {
+    static func save(_ listing: Listing, _ id: UUID, _ path: String, inMemory: Bool) {
         try? FileManager.default.createDirectory(at: folder(id), withIntermediateDirectories: true)
         let data = try? JSONEncoder().encode(listing)
-        for key in Set([path, listing.folder]) {
-            let file = url(id, key)
-            memory[file.path] = listing
-            try? data?.write(to: file)
+        for name in Set([path, listing.folder]) {
+            let file = url(id, name)
+            try? data?.write(to: file, options: .atomic)
+            if inMemory { memory.setObject(Box(listing), forKey: file.path as NSString) }
+            else { memory.removeObject(forKey: file.path as NSString) }
         }
     }
 
     static func clear(_ id: UUID) {
-        memory = memory.filter { !$0.key.contains(id.uuidString) }
+        memory.removeAllObjects()
         try? FileManager.default.removeItem(at: folder(id))
     }
 }
 
-/// Charge à l’avance les sous-dossiers, un par un, sur une seule connexion.
+/// Charge à l’avance les sous-dossiers, un par un.
 actor Prefetcher {
     static let shared = Prefetcher()
     private var queue: [(Server, String)] = []
-    private var workers = 0
+    private var running = false
     private var done: [String: Date] = [:]
 
     func load(_ folders: [(Server, String)]) {
-        queue = Array(folders.prefix(80))
-        while workers < 2 {
-            workers += 1
-            Task { await work() }
-        }
+        queue = Array(folders.prefix(30))
+        guard !running else { return }
+        running = true
+        Task { await work() }
     }
 
     private func work() async {
@@ -178,17 +196,15 @@ actor Prefetcher {
             let (server, path) = queue.removeFirst()
             let key = server.id.uuidString + path
             if let date = done[key], date.timeIntervalSinceNow > -120 { continue }
-            done[key] = Date()
             do {
-                let listing = try await Listing.fetch(server, path)
-                await ListingCache.save(listing, server.id, path)
+                _ = try await Listing.fetch(server, path, lane: .background)
+                done[key] = Date()
                 failures = 0
             } catch {
-                done[key] = nil
                 failures += 1
             }
         }
-        workers -= 1
+        running = false
     }
 }
 

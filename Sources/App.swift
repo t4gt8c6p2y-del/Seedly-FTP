@@ -163,26 +163,39 @@ struct SeedboxApp: App {
     }
 }
 
-enum Accent: String, CaseIterable {
-    case indigo, blue, teal, green, orange, red, pink, purple
-    var color: Color {
-        switch self {
-        case .indigo: return .indigo
-        case .blue: return .blue
-        case .teal: return .teal
-        case .green: return .green
-        case .orange: return .orange
-        case .red: return .red
-        case .pink: return .pink
-        case .purple: return .purple
+/// Couleur de l’app : un nom prédéfini ou « #RRVVBB » choisi librement.
+enum Theme {
+    static let presets = ["indigo", "blue", "teal", "green", "orange", "red", "pink", "purple"]
+
+    static func color(_ value: String) -> Color {
+        if value.hasPrefix("#"), let n = Int(value.dropFirst(), radix: 16) {
+            return Color(red: Double(n >> 16 & 255) / 255, green: Double(n >> 8 & 255) / 255,
+                         blue: Double(n & 255) / 255)
         }
+        switch value {
+        case "blue": return .blue
+        case "teal": return .teal
+        case "green": return .green
+        case "orange": return .orange
+        case "red": return .red
+        case "pink": return .pink
+        case "purple": return .purple
+        default: return .indigo
+        }
+    }
+
+    static func hex(_ color: Color) -> String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        let byte = { (v: CGFloat) -> Int in Int((min(max(v, 0), 1) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", byte(r), byte(g), byte(b))
     }
 }
 
 struct RootView: View {
     @EnvironmentObject var opener: Opener
     @Environment(\.scenePhase) private var phase
-    @AppStorage("accent") private var accent = Accent.indigo
+    @AppStorage("accent") private var accent = "indigo"
 
     var body: some View {
         TabView {
@@ -199,7 +212,7 @@ struct RootView: View {
         // Connexions prêtes au retour dans l’app, puis entretenues.
         .task(id: phase) {
             guard phase == .active else { return }
-            for server in Server.all { await FTPPool.shared.warm(server) }
+            for server in Server.all { await FTPPool.shared.warm(server, .browse) }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 25_000_000_000)
                 if !Task.isCancelled { await FTPPool.shared.keepAlive() }
@@ -221,6 +234,6 @@ struct RootView: View {
         .alert("Erreur", isPresented: $opener.error.isPresent()) {
             Button("OK", role: .cancel) {}
         } message: { Text(opener.error ?? "") }
-        .tint(accent.color)
+        .tint(Theme.color(accent))
     }
 }

@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct FileRow: View {
     let file: RemoteFile
+    var showPath = false
 
     // Couleur nil : celle choisie dans les réglages.
     private var icon: (String, Color?) {
@@ -27,6 +28,10 @@ struct FileRow: View {
                     if let date = file.date { Text(date, format: .dateTime.day().month().year()) }
                 }
                 .font(.caption).foregroundStyle(.secondary)
+                if showPath {
+                    Text(file.parent).font(.caption2).foregroundStyle(.tertiary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
             }
         }
     }
@@ -35,15 +40,16 @@ struct FileRow: View {
 /// Une ligne qui ouvre le dossier ou le fichier.
 struct FileLink: View {
     let file: RemoteFile
+    var showPath = false
     @EnvironmentObject var opener: Opener
 
     var body: some View {
         if file.isDirectory {
             if let server = Server.find(file.server) {
-                NavigationLink { BrowserView(server: server, path: file.path, title: file.name) } label: { FileRow(file: file) }
+                NavigationLink { BrowserView(server: server, path: file.path, title: file.name) } label: { FileRow(file: file, showPath: showPath) }
             }
         } else {
-            Button { opener.open(file) } label: { FileRow(file: file) }
+            Button { opener.open(file) } label: { FileRow(file: file, showPath: showPath) }
         }
     }
 }
@@ -51,11 +57,12 @@ struct FileLink: View {
 struct HomeView: View {
     @EnvironmentObject var favorites: Favorites
     @EnvironmentObject var opener: Opener
+    @AppStorage("showPath") private var showPath = false
 
     var body: some View {
         List {
             ForEach(favorites.files) { file in
-                FileLink(file: file)
+                FileLink(file: file, showPath: showPath)
                     .swipeActions { Button("Retirer", role: .destructive) { favorites.remove(file) } }
             }
             .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
@@ -82,6 +89,8 @@ struct BrowserView: View {
     @EnvironmentObject var favorites: Favorites
     @EnvironmentObject var opener: Opener
     @AppStorage("sort") private var sort = SortOrder.name
+    @AppStorage("showHidden") private var showHidden = false
+    @State private var seconds: Double?
     @State private var files: [RemoteFile] = []
     @State private var folder = ""
     @State private var search = ""
@@ -95,7 +104,10 @@ struct BrowserView: View {
     @State private var newName = ""
 
     private var shown: [RemoteFile] {
-        files.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+        files.filter {
+            (showHidden || !$0.name.hasPrefix("."))
+                && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
+        }
             .sorted { (a: RemoteFile, b: RemoteFile) -> Bool in
                 if a.isDirectory != b.isDirectory { return a.isDirectory }
                 switch sort {
@@ -133,10 +145,19 @@ struct BrowserView: View {
     }
 
     private var list: some View {
-        List(shown) { row($0) }
+        let items = shown // un seul tri par mise à jour de l’écran
+        return List {
+            ForEach(items) { row($0) }
+            if let seconds, !items.isEmpty {
+                Text("\(items.count) éléments · actualisé en \(String(format: "%.1f", seconds)) s")
+                    .font(.footnote).foregroundStyle(.secondary).listRowSeparator(.hidden)
+            }
+        }
         .overlay {
             if busy && files.isEmpty { ProgressView() }
-            else if files.isEmpty && error == nil { ContentUnavailableView("Dossier vide", systemImage: "folder") }
+            else if items.isEmpty && search.isEmpty && !busy && error == nil {
+                ContentUnavailableView("Dossier vide", systemImage: "folder")
+            }
         }
         .navigationTitle(title)
         .searchable(text: $search, prompt: "Rechercher dans ce dossier")
@@ -147,6 +168,7 @@ struct BrowserView: View {
             Menu {
                 Button { newName = ""; creating = true } label: { Label("Nouveau dossier", systemImage: "folder.badge.plus") }
                 Button { importing = true } label: { Label("Envoyer un fichier", systemImage: "square.and.arrow.up") }
+                Toggle(isOn: $showHidden) { Label("Éléments cachés", systemImage: "eye") }
                 Picker("Trier par", selection: $sort) {
                     ForEach(SortOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
@@ -221,11 +243,14 @@ struct BrowserView: View {
         defer { busy = false }
         do {
             // Tâche séparée : quitter l’écran ne coupe pas la connexion réutilisable.
+            let began = Date()
             let listing = try await Task { try await Listing.fetch(server, path) }.value
+            seconds = -began.timeIntervalSinceNow
             folder = listing.folder
             files = listing.files
-            ListingCache.save(listing, server.id, path)
-            let subfolders = listing.files.filter { $0.isDirectory && !$0.isLink }
+            let subfolders = listing.files.filter {
+                $0.isDirectory && !$0.isLink && (showHidden || !$0.name.hasPrefix("."))
+            }
             await Prefetcher.shared.load(subfolders.map { (server, $0.path) })
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
@@ -236,7 +261,7 @@ struct BrowserView: View {
         Task {
             busy = true
             do {
-                try await FTPSession.use(server) { try await work($0) }
+                try await FTPSession.use(server, lane: .browse) { try await work($0) }
                 then()
             } catch {
                 self.error = error.localizedDescription
@@ -252,6 +277,7 @@ struct FolderPicker: View {
     let title: String
     let cancel: () -> Void
     let choose: (String) -> Void
+    @AppStorage("showHidden") private var showHidden = false
     @State private var folders: [RemoteFile] = []
     @State private var current = ""
     @State private var error: String?
@@ -259,7 +285,7 @@ struct FolderPicker: View {
     var body: some View {
         List {
             if let error { Text(error).foregroundStyle(.red) }
-            ForEach(folders) { folder in
+            ForEach(folders.filter { showHidden || !$0.name.hasPrefix(".") }) { folder in
                 NavigationLink {
                     FolderPicker(server: server, path: folder.path, title: folder.name, cancel: cancel, choose: choose)
                 } label: { FileRow(file: folder) }
@@ -284,23 +310,33 @@ struct FolderPicker: View {
 
 struct SettingsView: View {
     @AppStorage("window") private var window = 5
-    @AppStorage("accent") private var accent = Accent.indigo
+    @AppStorage("accent") private var accent = "indigo"
+    @AppStorage("showPath") private var showPath = false
 
     var body: some View {
         Form {
             Section("Couleur") {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 16) {
-                    ForEach(Accent.allCases, id: \.self) { item in
-                        Button { accent = item } label: {
-                            Circle().fill(item.color).frame(width: 36, height: 36)
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    ForEach(Theme.presets, id: \.self) { name in
+                        Button { accent = name } label: {
+                            Circle().fill(Theme.color(name)).frame(width: 26, height: 26)
                                 .overlay {
-                                    if accent == item { Image(systemName: "checkmark").bold().foregroundStyle(.white) }
+                                    if accent == name {
+                                        Image(systemName: "checkmark").font(.caption2.bold()).foregroundStyle(.white)
+                                    }
                                 }
                         }
                         .buttonStyle(.plain)
                     }
+                    ColorPicker("Couleur personnalisée",
+                                selection: Binding(get: { Theme.color(accent) }, set: { accent = Theme.hex($0) }),
+                                supportsOpacity: false)
+                        .labelsHidden()
                 }
-                .padding(.vertical, 8)
+            }
+            Section("Favoris") {
+                Toggle("Afficher le chemin du dossier", isOn: $showPath)
             }
             Section {
                 LabeledContent("Minutes d’avance") {

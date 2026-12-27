@@ -59,8 +59,7 @@ actor StreamCache {
         self.duration = duration
         self.minutes = minutes
         playByte = min(size - 1, max(0, Int64(position * Double(size))))
-        var i = Int(playByte / chunk)
-        while have.contains(i) { i += 1 }
+        let i = firstMissing(from: Int(playByte / chunk))
         let ahead = max(0, min(size, Int64(i) * chunk) - playByte)
         return duration > 0 ? Double(ahead) / Double(size) * duration : 0
     }
@@ -90,6 +89,11 @@ actor StreamCache {
         return Int(Int64(end) / chunk)
     }
 
+    /// Premier bloc non téléchargé à partir de i, sans parcourir bloc par bloc.
+    private func firstMissing(from i: Int) -> Int {
+        have.rangeView.first { $0.contains(i) }?.upperBound ?? i
+    }
+
     /// Bloc attendu que la boucle principale doit aller chercher.
     private var wanted: Int? {
         if let d = demand, have.contains(d) { demand = nil }
@@ -100,7 +104,8 @@ actor StreamCache {
     private func next() -> Int? {
         if let d = wanted { return d }
         let from = Int(playByte / chunk), to = limit
-        guard from <= to, let i = (from...to).first(where: { !have.contains($0) }) else { return nil }
+        let i = firstMissing(from: from)
+        guard from <= to, i <= to else { return nil }
         // Petite marge pour ne pas se reconnecter à chaque bloc.
         let margin = to == last ? 0 : min(16, (to - from) / 4)
         return i <= to - margin ? i : nil
@@ -130,9 +135,9 @@ actor StreamCache {
 
     private func fetch(from start: Int, isTail: Bool = false) async throws {
         // Connexion déjà authentifiée, puis une autre préparée pour le prochain saut.
-        let session = try await FTPPool.shared.borrow(server)
+        let session = try await FTPPool.shared.borrow(server, .background)
         let spare = server
-        Task { await FTPPool.shared.warm(spare) }
+        Task { await FTPPool.shared.warm(spare, .background) }
         defer { session.close() }
         let data = try await session.openTransfer("RETR \(path)", offset: Int64(start) * chunk)
         defer { data.close() }

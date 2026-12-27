@@ -22,6 +22,10 @@ workflows:
         script: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Seedbox.app Payload/
-          zip -qry Seedbox.ipa Payload
+          du -sh Payload
+          # Retire les symboles inutiles à l'exécution (surtout ceux de VLC).
+          xcrun strip -S -x Payload/Seedbox.app/Seedbox Payload/Seedbox.app/Frameworks/MobileVLCKit.framework/MobileVLCKit || true
+          du -sh Payload
+          zip -qry -9 Seedbox.ipa Payload
     artifacts:
       - Seedbox.ipa

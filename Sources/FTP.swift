@@ -32,10 +32,19 @@ final class Socket {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "socket")
     private var finished = false
+    var timeout: Double = 30
 
     init(_ connection: NWConnection) { self.connection = connection }
-    convenience init(host: String, port: UInt16) {
-        self.init(NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp))
+    convenience init(host: NWEndpoint.Host, port: UInt16) {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true // les commandes FTP sont courtes : on les envoie sans attendre
+        self.init(NWConnection(host: host, port: NWEndpoint.Port(rawValue: port)!, using: NWParameters(tls: nil, tcp: tcp)))
+    }
+
+    /// Adresse IP réellement jointe.
+    var remoteHost: NWEndpoint.Host? {
+        if case .hostPort(let host, _)? = connection.currentPath?.remoteEndpoint { return host }
+        return nil
     }
 
     func connect() async throws {
@@ -62,7 +71,7 @@ final class Socket {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Data?, Error>) in
                 let watchdog = DispatchWorkItem { [connection] in connection.cancel() }
-                queue.asyncAfter(deadline: .now() + 30, execute: watchdog)
+                queue.asyncAfter(deadline: .now() + timeout, execute: watchdog)
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
                     watchdog.cancel()
                     if complete { self.finished = true }
@@ -91,7 +100,6 @@ final class FTPSession {
     private let control: Socket
     private let server: Server
     private var buffer = Data()
-    private var mlsd: Bool?
     private var home = "/"
     private var usesEPSV = true
     /// Vrai si la session ne doit plus être réutilisée.
@@ -99,7 +107,7 @@ final class FTPSession {
 
     private init(_ server: Server) {
         self.server = server
-        control = Socket(host: server.host, port: server.port)
+        control = Socket(host: NWEndpoint.Host(server.host), port: server.port)
     }
 
     static func open(_ server: Server, password: String? = nil) async throws -> FTPSession {
@@ -123,16 +131,24 @@ final class FTPSession {
     }
 
     /// Emprunte une connexion déjà ouverte : pas de nouvelle authentification.
-    static func use<T>(_ server: Server, _ body: (FTPSession) async throws -> T) async throws -> T {
-        let s = try await FTPPool.shared.borrow(server)
+    static func use<T>(_ server: Server, lane: FTPPool.Lane = .background,
+                       _ body: (FTPSession) async throws -> T) async throws -> T {
+        let s = try await FTPPool.shared.borrow(server, lane)
         do {
             let value = try await body(s)
-            await FTPPool.shared.give(s, server.id)
+            await FTPPool.shared.give(s, server.id, lane)
             return value
         } catch {
             s.close()
             throw error
         }
+    }
+
+    /// Vérifie vite qu’une connexion en attente répond encore.
+    func ping() async -> Bool {
+        control.timeout = 4
+        defer { control.timeout = 30 }
+        return (try? await run("NOOP", [2])) != nil
     }
 
     func close() { control.close() }
@@ -173,21 +189,6 @@ final class FTPSession {
         return try await expect(accepted)
     }
 
-    private func supportsMLSD() async throws -> Bool {
-        try await write("FEAT")
-        var line = try await readLine()
-        guard line.hasPrefix("211-") else {
-            while line.hasPrefix("\(line.prefix(3))-") { line = try await readLine() }
-            return false
-        }
-        var found = false
-        while !line.hasPrefix("211 ") {
-            line = try await readLine()
-            if line.uppercased().contains("MLST") { found = true }
-        }
-        return found
-    }
-
     func openTransfer(_ command: String, offset: Int64 = 0) async throws -> Socket {
         var found: UInt16?
         if usesEPSV {
@@ -207,8 +208,9 @@ final class FTPSession {
             }
             port = p
         }
-        // On garde l'adresse du serveur : celle renvoyée par PASV est souvent une IP interne.
-        let data = Socket(host: server.host, port: port)
+        // Même adresse IP que la connexion principale : pas de nouvelle résolution de nom,
+        // et on ignore l’IP (souvent interne) renvoyée par PASV.
+        let data = Socket(host: control.remoteHost ?? NWEndpoint.Host(server.host), port: port)
         do {
             try await data.connect()
             if offset > 0 { try await run("REST \(offset)", [350]) }
@@ -229,19 +231,30 @@ final class FTPSession {
     func list(_ requested: String) async throws -> [RemoteFile] {
         let path = try await directory(requested)
         try await run("CWD \(path)", [2])
-        if mlsd == nil { mlsd = try await supportsMLSD() }
-        let modern = mlsd == true
-        let data = try await openTransfer(modern ? "MLSD" : "LIST")
+        // -a : inclut les éléments cachés (.config, etc.).
+        let raw = try await lines("LIST -a")
+        var files = raw.compactMap { Self.parseLIST($0, in: path) }
+        // Format inconnu : on essaie la commande normalisée.
+        if !raw.contains(where: { line in line.first.map { "d-l".contains($0) } ?? false }) {
+            files = ((try? await lines("MLSD")) ?? []).compactMap { Self.parseMLSD($0, in: path) }
+        }
+        return files.map { file in
+            var f = file
+            f.server = server.id
+            return f
+        }
+    }
+
+    private func lines(_ command: String) async throws -> [String] {
+        let data = try await openTransfer(command)
         defer { data.close() }
         var raw = Data()
         while let part = try await data.receive() { raw.append(part) }
+        // À fermer tout de suite : certains serveurs attendent cela avant de répondre.
+        data.close()
         try await expect([2])
         let text = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) ?? ""
-        return text.components(separatedBy: .newlines).compactMap { line -> RemoteFile? in
-            var file = modern ? Self.parseMLSD(line, in: path) : Self.parseLIST(line, in: path)
-            file?.server = server.id
-            return file
-        }
+        return text.components(separatedBy: .newlines).filter { !$0.isEmpty }
     }
 
     // Créer un DateFormatter par ligne ralentit beaucoup les gros dossiers.
@@ -303,6 +316,7 @@ final class FTPSession {
             received += Int64(part.count)
             progress(received)
         }
+        data.close()
         if file.size > 0 && received < file.size { throw FTPError("Téléchargement incomplet.") }
         if (try? await expect([2])) == nil { broken = true }
     }
