@@ -1,0 +1,28 @@
+name: Construire l'IPA
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: pod install
+      - name: Compiler sans signature
+        run: |
+          set -o pipefail
+          xcodebuild -workspace Seedbox.xcworkspace -scheme Seedbox -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Créer l'IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Seedbox.app Payload/
+          zip -qry Seedbox.ipa Payload
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Seedbox-ipa
+          path: Seedbox.ipa
