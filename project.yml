@@ -10,6 +10,9 @@ targets:
     platform: iOS
     sources: [Sources]
     scheme: {}
+    dependencies:
+      - framework: Frameworks/VLCKit.xcframework
+        embed: true
     info:
       path: Info.plist
       properties:
@@ -19,12 +22,14 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes: [audio]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSLocalNetworkUsageDescription: Accéder à un serveur FTP sur ton réseau.
     settings:
       base:
         SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge.h
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

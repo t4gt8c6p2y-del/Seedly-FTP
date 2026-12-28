@@ -1,17 +1,17 @@
 import SwiftUI
 import AVKit
 import MediaPlayer
-import MobileVLCKit
+import VLCKit
 
-struct Track: Identifiable, Equatable {
-    let id: Int32
+struct TrackChoice: Identifiable, Equatable {
+    let id: Int // position dans la liste des pistes, -1 = aucune
     let name: String
 }
 
 @MainActor
 final class PlayerModel: ObservableObject {
     let player = VLCMediaPlayer()
-    let surface = UIView()
+    let surface = PiPSurface()
     @Published var time: Double = 0
     @Published var duration: Double = 0
     @Published var playing = false
@@ -19,11 +19,11 @@ final class PlayerModel: ObservableObject {
     @Published var error: String?
     @Published var volume: Float = 0
     @Published var muted = false
-    @Published var videoSize = CGSize.zero
-    @Published var audioTracks: [Track] = []
-    @Published var subtitleTracks: [Track] = []
-    @Published var audioID: Int32 = -1
-    @Published var subtitleID: Int32 = -1
+    @Published var pipReady = false
+    @Published var audioTracks: [TrackChoice] = []
+    @Published var subtitleTracks: [TrackChoice] = []
+    @Published var audioID = -1
+    @Published var subtitleID = -1
     @Published var rate: Float = 1
 
     private var media: VLCMedia?
@@ -35,7 +35,7 @@ final class PlayerModel: ObservableObject {
     private var key = ""
     private var closed = false
     private var local = false
-    private var savedAudio: Int32 = -1
+    private var volumeSet = Date.distantPast
     var scrubbing = false
 
     func start(_ file: RemoteFile) async {
@@ -80,6 +80,7 @@ final class PlayerModel: ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(true)
         self.media = media
         if !local { self.media?.addOption(":network-caching=400") }
+        surface.player = player
         player.drawable = surface
         player.media = media
         player.play()
@@ -122,19 +123,19 @@ final class PlayerModel: ObservableObject {
         if self[keyPath: path] != value { self[keyPath: path] = value }
     }
 
-    private func tracks(_ ids: Any?, _ names: Any?) -> [Track] {
-        let ids = ids as? [NSNumber] ?? []
-        let names = names as? [String] ?? []
-        return zip(ids, names).map { Track(id: $0.int32Value, name: $1) }
-    }
-
     private func tick() async {
         update(\.duration, Double(media?.length.intValue ?? 0) / 1000)
-        update(\.playing, player.isPlaying)
-        update(\.volume, AVAudioSession.sharedInstance().outputVolume)
+        if playing != player.isPlaying {
+            playing = player.isPlaying
+            surface.refreshPiP()
+        }
+        update(\.pipReady, surface.canPiP)
+        if Date().timeIntervalSince(volumeSet) > 1 {
+            update(\.volume, AVAudioSession.sharedInstance().outputVolume)
+        }
         if duration > 0 && playing {
             if let position = resume {
-                player.position = Float(position)
+                player.position = position
                 resume = nil
                 time = position * duration
             } else if !scrubbing {
@@ -144,11 +145,12 @@ final class PlayerModel: ObservableObject {
                 player.addPlaybackSlave(url, type: .subtitle, enforce: true)
                 subtitle = nil
             }
-            update(\.videoSize, player.videoSize)
-            update(\.audioTracks, tracks(player.audioTrackIndexes, player.audioTrackNames))
-            update(\.subtitleTracks, tracks(player.videoSubTitlesIndexes, player.videoSubTitlesNames))
-            update(\.audioID, player.currentAudioTrackIndex)
-            update(\.subtitleID, player.currentVideoSubTitleIndex)
+            let audio = player.audioTracks
+            let text = player.textTracks
+            update(\.audioTracks, audio.enumerated().map { TrackChoice(id: $0.offset, name: $0.element.trackName) })
+            update(\.subtitleTracks, text.enumerated().map { TrackChoice(id: $0.offset, name: $0.element.trackName) })
+            update(\.audioID, audio.firstIndex { $0.isSelected } ?? -1)
+            update(\.subtitleID, text.firstIndex { $0.isSelected } ?? -1)
         }
         if player.state == .error { update(\.error, "Lecture impossible.") }
         if local { return update(\.ahead, max(0, duration - time)) }
@@ -165,16 +167,35 @@ final class PlayerModel: ObservableObject {
     func toggle() {
         if player.isPlaying { player.pause() } else { player.play() }
         playing.toggle()
+        surface.refreshPiP()
+    }
+
+    func setFill(_ fill: Bool) {
+        player.videoFitMode = fill ? .larger : .smaller
+    }
+
+    func setVolume(_ value: Float) {
+        volumeSet = Date()
+        volume = value
+        SystemVolume.set(value)
+        if muted && value > 0 { toggleMute() }
     }
 
     func toggleMute() {
-        if muted {
-            player.currentAudioTrackIndex = savedAudio
-        } else {
-            savedAudio = player.currentAudioTrackIndex
-            player.currentAudioTrackIndex = -1
-        }
         muted.toggle()
+        let audio: VLCAudio? = player.audio
+        audio?.isMuted = muted
+    }
+
+    func selectAudio(_ index: Int) {
+        let list = player.audioTracks
+        if list.indices.contains(index) { list[index].isSelectedExclusively = true }
+    }
+
+    func selectSubtitle(_ index: Int) {
+        let list = player.textTracks
+        if list.indices.contains(index) { list[index].isSelectedExclusively = true }
+        else { player.deselectAllTextTracks() }
     }
 
     func setRate(_ value: Float) {
@@ -185,7 +206,7 @@ final class PlayerModel: ObservableObject {
     func seek(to seconds: Double) {
         guard duration > 0 else { return }
         time = min(max(0, seconds), duration - 1)
-        player.position = Float(time / duration)
+        player.position = time / duration
     }
 
     func scrub(to seconds: Double, ended: Bool) {
@@ -201,6 +222,7 @@ final class PlayerModel: ObservableObject {
             else if position >= 0.95 { UserDefaults.standard.removeObject(forKey: key) }
         }
         ticker?.cancel()
+        surface.stopPiP()
         player.stop()
         server?.stop()
         let old = cache
@@ -216,15 +238,44 @@ struct VideoSurface: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
-/// Curseur du volume de l’iPhone.
-struct VolumeSlider: UIViewRepresentable {
+/// Volume de l’iPhone, piloté par le curseur d’un MPVolumeView invisible.
+@MainActor
+enum SystemVolume {
+    static weak var view: MPVolumeView?
+    static func set(_ value: Float) {
+        view?.subviews.compactMap { $0 as? UISlider }.first?.value = value
+    }
+}
+
+struct VolumeHost: UIViewRepresentable {
     func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView()
-        view.showsRouteButton = false
-        view.tintColor = .white
+        let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 100, height: 30))
+        SystemVolume.view = view
         return view
     }
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
+/// Curseur fin, sans grosse poignée.
+struct VolumeBar: View {
+    let value: Float
+    let change: (Float) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.25))
+                Capsule().fill(.white).frame(width: geo.size.width * CGFloat(value))
+            }
+            .frame(height: 4)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged {
+                change(Float(min(max($0.location.x / geo.size.width, 0), 1)))
+            })
+        }
+        .frame(height: 30)
+    }
 }
 
 struct RoutePicker: UIViewRepresentable {
@@ -252,18 +303,26 @@ extension View {
     }
 }
 
+/// Icône d’un bouton plein.
 @MainActor
-private func circleIcon(_ name: String) -> some View {
-    Image(systemName: name).font(.title3).frame(width: 26, height: 30)
+private func icon(_ name: String) -> some View {
+    Image(systemName: name).font(.system(size: 15, weight: .semibold)).frame(width: 36, height: 36)
+        .contentShape(Rectangle())
+}
+
+/// Icône d’un menu : le style verre ajoute sa propre marge.
+@MainActor
+private func menuIcon(_ name: String) -> some View {
+    Image(systemName: name).font(.system(size: 15, weight: .semibold)).frame(width: 18, height: 22)
 }
 
 /// Réglages audio, sous-titres et vitesse. Isolé pour ne pas clignoter pendant la lecture.
 struct TrackMenu: View, Equatable {
     let model: PlayerModel
-    let audio: [Track]
-    let subtitles: [Track]
-    let audioID: Int32
-    let subtitleID: Int32
+    let audio: [TrackChoice]
+    let subtitles: [TrackChoice]
+    let audioID: Int
+    let subtitleID: Int
     let rate: Float
 
     nonisolated static func == (a: TrackMenu, b: TrackMenu) -> Bool {
@@ -275,12 +334,13 @@ struct TrackMenu: View, Equatable {
         Menu {
             Menu {
                 ForEach(audio) { track in
-                    choice(track.name, track.id == audioID) { model.player.currentAudioTrackIndex = track.id }
+                    choice(track.name, track.id == audioID) { model.selectAudio(track.id) }
                 }
             } label: { Label("Audio", systemImage: "waveform") }
             Menu {
+                choice("Aucun", subtitleID < 0) { model.selectSubtitle(-1) }
                 ForEach(subtitles) { track in
-                    choice(track.name, track.id == subtitleID) { model.player.currentVideoSubTitleIndex = track.id }
+                    choice(track.name, track.id == subtitleID) { model.selectSubtitle(track.id) }
                 }
             } label: { Label("Sous-titres", systemImage: "captions.bubble") }
             Menu {
@@ -288,9 +348,10 @@ struct TrackMenu: View, Equatable {
                     choice("\(value.formatted())×", value == rate) { model.setRate(value) }
                 }
             } label: { Label("Vitesse", systemImage: "speedometer") }
-        } label: { circleIcon("gearshape.fill") }
+        } label: { menuIcon("gearshape.fill") }
         .menuStyle(.button)
         .glassCircle()
+        .controlSize(.small)
     }
 
     @ViewBuilder
@@ -318,9 +379,10 @@ struct PlaylistMenu: View, Equatable {
                     if file.path == current.path { Label(file.name, systemImage: "checkmark") } else { Text(file.name) }
                 }
             }
-        } label: { circleIcon("list.and.film") }
+        } label: { menuIcon("list.and.film") }
         .menuStyle(.button)
         .glassCircle()
+        .controlSize(.small)
     }
 }
 
@@ -342,14 +404,14 @@ struct ProgressBar: View {
                 Capsule().fill(.white.opacity(0.5)).frame(width: part(buffered))
                 Capsule().fill(.white).frame(width: part(time))
             }
-            .frame(height: 6)
+            .frame(height: 4)
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { scrub(Double($0.location.x / width) * duration, false) }
                 .onEnded { scrub(Double($0.location.x / width) * duration, true) })
         }
-        .frame(height: 24)
+        .frame(height: 20)
     }
 }
 
@@ -376,6 +438,7 @@ struct PlayerView: View {
     @StateObject private var model = PlayerModel()
     @Environment(\.dismiss) private var dismiss
     @AppStorage("showBuffer") private var showBuffer = true
+    @AppStorage("showTotal") private var showTotal = false
     @State private var controls = true
     @State private var fill = false
     @State private var playlist: [RemoteFile] = []
@@ -385,11 +448,8 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            GeometryReader { geo in
-                VideoSurface(view: model.surface).scaleEffect(fill ? zoom(in: geo.size) : 1)
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            VideoSurface(view: model.surface).ignoresSafeArea().allowsHitTesting(false)
+            VolumeHost().frame(width: 1, height: 1).opacity(0.02).allowsHitTesting(false)
             if isAudio { Image(systemName: "music.note").font(.system(size: 90)).foregroundStyle(.secondary) }
             if let error = model.error {
                 Text(error).multilineTextAlignment(.center).padding()
@@ -397,7 +457,11 @@ struct PlayerView: View {
             } else if !model.playing && model.duration == 0 {
                 ProgressView("Ouverture…").controlSize(.large)
             }
-            if controls || model.error != nil { overlay }
+            if controls || model.error != nil {
+                // Voile léger : les boutons restent lisibles sur une image claire.
+                Color.black.opacity(0.3).ignoresSafeArea().allowsHitTesting(false)
+                overlay.dynamicTypeSize(...DynamicTypeSize.large)
+            }
         }
         .contentShape(Rectangle())
         .onTapGesture { withAnimation { controls.toggle() } }
@@ -414,24 +478,21 @@ struct PlayerView: View {
         .onDisappear { model.stop() }
     }
 
-    /// Facteur d’agrandissement pour remplir l’écran sans bandes noires.
-    private func zoom(in screen: CGSize) -> CGFloat {
-        let video = model.videoSize
-        guard video.width > 0, video.height > 0, screen.width > 0, screen.height > 0 else { return 1 }
-        let x = screen.width / video.width, y = screen.height / video.height
-        return max(x, y) / min(x, y)
+    private var volumeIcon: String {
+        if model.muted || model.volume < 0.01 { return "speaker.slash.fill" }
+        return model.volume <= 0.65 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"
     }
 
     private var overlay: some View {
         ZStack {
-            HStack(spacing: 56) {
+            HStack(spacing: 52) {
                 Button { model.seek(to: model.time - 10) } label: { Image(systemName: "gobackward.10") }
                 Button { model.toggle() } label: {
-                    Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 50)).frame(width: 60)
+                    Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 36)).frame(width: 44)
                 }
                 Button { model.seek(to: model.time + 10) } label: { Image(systemName: "goforward.10") }
             }
-            .font(.system(size: 32))
+            .font(.system(size: 25))
             VStack {
                 topBar
                 Spacer()
@@ -445,36 +506,53 @@ struct PlayerView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            Button { dismiss() } label: { circleIcon("xmark") }.glassCircle()
-            Button { withAnimation { fill.toggle() } } label: {
-                circleIcon(fill ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
-            }
-            .glassCircle()
-            Spacer()
-            HStack(spacing: 8) {
-                Text("\(Int((model.volume * 100).rounded())) %").font(.subheadline.monospacedDigit()).frame(width: 48)
-                VolumeSlider().frame(height: 30)
-                Button { model.toggleMute() } label: {
-                    Image(systemName: model.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 26)
+        HStack(spacing: 8) {
+            Button { dismiss() } label: { icon("xmark") }
+                .buttonStyle(.plain)
+                .glassShape(Circle())
+            HStack(spacing: 0) {
+                Button {
+                    fill.toggle()
+                    model.setFill(fill)
+                } label: {
+                    icon(fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                if !isAudio {
+                    Button { model.surface.startPiP() } label: { icon("pip.enter") }
+                        .disabled(!model.pipReady)
+                        .opacity(model.pipReady ? 1 : 0.4)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(width: 210, height: 46)
+            .buttonStyle(.plain)
+            .padding(.horizontal, 4)
+            .glassShape(Capsule())
+            Spacer()
+            HStack(spacing: 8) {
+                Text("\(Int((model.volume * 100).rounded())) %").font(.caption.monospacedDigit()).frame(width: 40)
+                VolumeBar(value: model.volume) { model.setVolume($0) }
+                Button { model.toggleMute() } label: {
+                    Image(systemName: volumeIcon).font(.system(size: 14, weight: .semibold))
+                        .frame(width: 22, height: 30)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .frame(width: 180, height: 36)
             .glassShape(Capsule())
         }
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 6) {
-            HStack(alignment: .bottom, spacing: 8) {
+        VStack(spacing: 2) {
+            HStack(spacing: 6) {
                 Text((file.name as NSString).deletingPathExtension)
-                    .font(.title3.bold()).lineLimit(2)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1).truncationMode(.middle)
                 Spacer()
                 TrackMenu(model: model, audio: model.audioTracks, subtitles: model.subtitleTracks,
                           audioID: model.audioID, subtitleID: model.subtitleID, rate: model.rate)
                     .equatable()
-                RoutePicker().frame(width: 26, height: 30).padding(9).glassShape(Circle())
+                RoutePicker().frame(width: 22, height: 22).padding(7).glassShape(Circle())
                 PlaylistMenu(files: playlist, current: file, select: select).equatable()
             }
             ProgressBar(time: model.time, duration: model.duration, buffered: model.time + model.ahead) {
@@ -485,10 +563,16 @@ struct PlayerView: View {
                 Spacer()
                 if showBuffer { Text("\(clock(model.ahead)) prétéléchargé à l’avance") }
                 Spacer()
-                Text("-" + clock(model.duration - model.time))
+                // Un appui : temps restant ou durée totale.
+                Button { showTotal.toggle() } label: {
+                    Text(showTotal ? clock(model.duration) : "-" + clock(model.duration - model.time))
+                        .frame(minWidth: 56, minHeight: 24, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.white.opacity(0.7))
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.75))
         }
     }
 }

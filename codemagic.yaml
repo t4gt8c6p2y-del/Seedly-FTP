@@ -5,17 +5,17 @@ workflows:
     max_build_duration: 30
     environment:
       xcode: 26.3
-      cocoapods: default
     scripts:
+      - name: Télécharger VLCKit 4
+        script: sh get_vlckit.sh
       - name: Préparer le projet
         script: |
           which xcodegen || brew install xcodegen
           xcodegen generate
-          pod install
       - name: Compiler sans signature
         script: |
           set -o pipefail
-          xcodebuild -workspace Seedbox.xcworkspace -scheme Seedbox -configuration Release \
+          xcodebuild -project Seedbox.xcodeproj -scheme Seedbox -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
       - name: Créer l'IPA
@@ -24,7 +24,7 @@ workflows:
           cp -R build/Build/Products/Release-iphoneos/Seedbox.app Payload/
           du -sh Payload
           # Retire les symboles inutiles à l'exécution (surtout ceux de VLC).
-          xcrun strip -S -x Payload/Seedbox.app/Seedbox Payload/Seedbox.app/Frameworks/MobileVLCKit.framework/MobileVLCKit || true
+          xcrun strip -S -x Payload/Seedbox.app/Seedbox Payload/Seedbox.app/Frameworks/VLCKit.framework/VLCKit || true
           du -sh Payload
           zip -qry -9 Seedbox.ipa Payload
     artifacts:
