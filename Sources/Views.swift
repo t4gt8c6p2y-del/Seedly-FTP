@@ -141,6 +141,10 @@ struct BrowserView: View {
     @AppStorage("sort") private var sort = SortOrder.name
     @AppStorage("showHidden") private var showHidden = false
     @State private var seconds: Double?
+    @State private var selecting = false
+    @State private var selection = Set<String>()
+    @State private var movingMany = false
+    @State private var deletingMany = false
     @State private var files: [RemoteFile] = []
     @State private var folder = ""
     @State private var search = ""
@@ -195,22 +199,95 @@ struct BrowserView: View {
         Button(role: .destructive) { deleting = file } label: { Label("Supprimer", systemImage: "trash") }
     }
 
-    private var list: some View {
+    private var chosen: [RemoteFile] { files.filter { selection.contains($0.id) } }
+
+    private func endSelection() {
+        selecting = false
+        selection = []
+    }
+
+    /// Déplace sans jamais écraser un élément du même nom.
+    private func move(_ items: [RemoteFile], into destination: String) {
+        let moves = items.map { (file: $0, target: joinPath(destination, $0.name)) }.filter { $0.target != $0.file.path }
+        guard !moves.isEmpty else { return }
+        act { session in
+            let taken = Set(try await session.list(destination).map(\.name))
+            if let conflict = moves.first(where: { taken.contains($0.file.name) }) {
+                throw FTPError("« \(conflict.file.name) » existe déjà dans ce dossier.")
+            }
+            for move in moves { try await session.rename(move.file.path, to: move.target) }
+        } then: {
+            for move in moves {
+                favorites.move(move.file, to: move.target)
+                OfflineStore.shared.moved(move.file, to: move.target)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var selectionBar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            let all = !shown.isEmpty && selection.count == shown.count
+            Button(all ? "Tout désélectionner" : "Tout sélectionner") {
+                selection = all ? [] : Set(shown.map(\.id))
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) { Button("Terminé") { endSelection() }.fontWeight(.semibold) }
+        ToolbarItemGroup(placement: .bottomBar) {
+            Button {
+                let all = chosen.allSatisfy { favorites.contains($0) }
+                for file in chosen where all || !favorites.contains(file) { favorites.toggle(file) }
+                endSelection()
+            } label: { Image(systemName: "star") }
+            .disabled(selection.isEmpty)
+            Spacer()
+            Button {
+                let store = OfflineStore.shared
+                let all = chosen.allSatisfy { store.isPinned($0) }
+                for file in chosen { if all { store.remove(file) } else { store.keep(file) } }
+                endSelection()
+            } label: { Image(systemName: "arrow.down.circle") }
+            .disabled(selection.isEmpty)
+            Spacer()
+            Button { movingMany = true } label: { Image(systemName: "folder") }
+                .disabled(selection.isEmpty)
+            Spacer()
+            Button {
+                opener.export(chosen.filter { !$0.isDirectory })
+                endSelection()
+            } label: { Image(systemName: "square.and.arrow.up") }
+            .disabled(!chosen.contains { !$0.isDirectory })
+            Spacer()
+            Button(role: .destructive) { deletingMany = true } label: { Image(systemName: "trash") }
+                .disabled(selection.isEmpty)
+        }
+    }
+
+    private var heading: String {
+        selecting ? "\(selection.count) sélectionné(s)" : title
+    }
+
+    private var table: some View {
         let items = shown // un seul tri par mise à jour de l’écran
         let latest = files.compactMap(\.date).max()
-        return List {
-            ForEach(items) { row($0) }
+        return List(selection: $selection) {
+            ForEach(items) { file in
+                // En sélection, un appui coche la ligne au lieu de l’ouvrir.
+                if selecting { FileRow(file: file) } else { row(file) }
+            }
             if let seconds, !items.isEmpty {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    HStack(spacing: 8) {
-                        Text("\(items.count) éléments · affiché en \(String(format: "%.1f", seconds)) s")
-                        Spacer(minLength: 0)
-                        if let latest { Text("dernière modification il y a \(ago(latest))") }
-                    }
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .lineLimit(1).minimumScaleFactor(0.7)
+                    // Une seule ligne, avec le même séparateur entre chaque information.
+                    Text(([items.count == 1 ? "1 élément" : "\(items.count) éléments",
+                           "affiché en \(seconds.formatted(.number.precision(.fractionLength(1)))) s"]
+                          + (latest.map { ["dernière modification il y a \(ago($0))"] } ?? []))
+                        .joined(separator: "  ·  "))
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.6)
+                        .frame(maxWidth: .infinity)
                 }
                 .listRowSeparator(.hidden)
+                .selectionDisabled()
             }
         }
         .overlay {
@@ -219,25 +296,67 @@ struct BrowserView: View {
                 ContentUnavailableView("Dossier vide", systemImage: "folder")
             }
         }
-        .navigationTitle(title)
+    }
+
+    private var list: some View {
+        table
+        .environment(\.editMode, .constant(selecting ? .active : .inactive))
+        .navigationTitle(heading)
+        .navigationBarBackButtonHidden(selecting)
+        .toolbar(selecting ? .hidden : .visible, for: .tabBar)
         .searchable(text: $search, prompt: "Rechercher dans ce dossier")
         .refreshable { await load() }
         .task { await load() }
         .toolbar {
-            if busy && !files.isEmpty { ProgressView() }
-            Menu {
-                Button { newName = ""; creating = true } label: { Label("Nouveau dossier", systemImage: "folder.badge.plus") }
-                Button { importing = true } label: { Label("Envoyer un fichier", systemImage: "square.and.arrow.up") }
-                Toggle(isOn: $showHidden) { Label("Éléments cachés", systemImage: "eye") }
-                Picker("Trier par", selection: $sort) {
-                    ForEach(SortOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            if selecting {
+                selectionBar
+            } else {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if busy && !files.isEmpty { ProgressView() }
+                                Menu {
+                        Button { selecting = true } label: { Label("Sélectionner", systemImage: "checkmark.circle") }
+                            .disabled(files.isEmpty)
+                        Button { newName = ""; creating = true } label: { Label("Nouveau dossier", systemImage: "folder.badge.plus") }
+                        Button { importing = true } label: { Label("Envoyer un fichier", systemImage: "square.and.arrow.up") }
+                        Toggle(isOn: $showHidden) { Label("Éléments cachés", systemImage: "eye") }
+                        Picker("Trier par", selection: $sort) {
+                            ForEach(SortOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
                 }
-            } label: { Image(systemName: "ellipsis.circle") }
+            }
+        }
+    }
+
+    private var batchActions: some View {
+        list
+        .sheet(isPresented: $movingMany) {
+            NavigationStack {
+                FolderPicker(server: server, path: "", title: "Déplacer vers", cancel: { movingMany = false }) { destination in
+                    movingMany = false
+                    move(chosen, into: destination)
+                    endSelection()
+                }
+            }
+        }
+        .alert("Supprimer la sélection ?", isPresented: $deletingMany) {
+            Button("Supprimer", role: .destructive) {
+                let items = chosen
+                endSelection()
+                act { session in
+                    for file in items { try await session.delete(file) }
+                } then: {
+                    for file in items { favorites.remove(file) }
+                }
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: {
+            Text("\(selection.count) élément(s) seront effacés de la seedbox, avec le contenu des dossiers.")
         }
     }
 
     var body: some View {
-        list
+        batchActions
         .alert("Nouveau dossier", isPresented: $creating) {
             TextField("Nom", text: $newName)
             Button("Créer") {
@@ -269,8 +388,7 @@ struct BrowserView: View {
             NavigationStack {
                 FolderPicker(server: server, path: "", title: "Déplacer vers", cancel: { moving = nil }) { destination in
                     moving = nil
-                    let target = joinPath(destination, file.name)
-                    if target != file.path { move(file, to: target) }
+                    move([file], into: destination)
                 }
             }
         }

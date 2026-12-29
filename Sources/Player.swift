@@ -36,6 +36,7 @@ final class PlayerModel: ObservableObject {
     private var closed = false
     private var local = false
     private var volumeSet = Date.distantPast
+    private var seekedAt = Date.distantPast
     var scrubbing = false
 
     func start(_ file: RemoteFile) async {
@@ -138,7 +139,7 @@ final class PlayerModel: ObservableObject {
                 player.position = position
                 resume = nil
                 time = position * duration
-            } else if !scrubbing {
+            } else if !scrubbing && Date().timeIntervalSince(seekedAt) > 1 {
                 update(\.time, Double(player.time.intValue) / 1000)
             }
             if let url = subtitle {
@@ -206,8 +207,13 @@ final class PlayerModel: ObservableObject {
     func seek(to seconds: Double) {
         guard duration > 0 else { return }
         time = min(max(0, seconds), duration - 1)
+        seekedAt = Date()
         player.position = time / duration
     }
+
+    /// Accélération momentanée (appui long), sans changer la vitesse choisie.
+    func boost(_ value: Float) { player.rate = value }
+    func endBoost() { player.rate = rate }
 
     func scrub(to seconds: Double, ended: Bool) {
         scrubbing = !ended
@@ -256,23 +262,33 @@ struct VolumeHost: UIViewRepresentable {
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
 
-/// Curseur fin, sans grosse poignée.
+/// Curseur fin avec une petite poignée ovale, façon iOS.
 struct VolumeBar: View {
     let value: Float
     let change: (Float) -> Void
+    @State private var dragging = false
 
     var body: some View {
         GeometryReader { geo in
+            let thumb: CGFloat = 20
+            let travel = max(geo.size.width - thumb, 1)
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.25))
-                Capsule().fill(.white).frame(width: geo.size.width * CGFloat(value))
+                Capsule().fill(.white.opacity(0.25)).frame(height: 4)
+                Capsule().fill(.white).frame(width: travel * CGFloat(value) + thumb / 2, height: 4)
+                Capsule().fill(.white)
+                    .frame(width: thumb, height: 13)
+                    .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                    .scaleEffect(dragging ? 1.3 : 1)
+                    .offset(x: travel * CGFloat(value))
             }
-            .frame(height: 4)
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged {
-                change(Float(min(max($0.location.x / geo.size.width, 0), 1)))
-            })
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged {
+                    withAnimation(.snappy(duration: 0.15)) { dragging = true }
+                    change(Float(min(max(($0.location.x - thumb / 2) / travel, 0), 1)))
+                }
+                .onEnded { _ in withAnimation(.snappy) { dragging = false } })
         }
         .frame(height: 30)
     }
@@ -295,25 +311,22 @@ extension View {
         else { background(.ultraThinMaterial, in: shape) }
     }
 
-    /// Bouton rond : sur iOS 26, un menu naît directement du bouton.
-    @ViewBuilder
-    func glassCircle() -> some View {
-        if #available(iOS 26.0, *) { buttonStyle(.glass).buttonBorderShape(.circle) }
-        else { buttonStyle(.bordered).buttonBorderShape(.circle) }
+}
+
+/// Taille commune à tous les boutons ronds du lecteur.
+private let buttonSide: CGFloat = 40
+
+/// Rond en verre de taille fixe, identique pour les boutons et les menus.
+struct GlassCircleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: buttonSide, height: buttonSide)
+            .contentShape(Circle())
+            .glassShape(Circle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
     }
-}
-
-/// Icône d’un bouton plein.
-@MainActor
-private func icon(_ name: String) -> some View {
-    Image(systemName: name).font(.system(size: 15, weight: .semibold)).frame(width: 36, height: 36)
-        .contentShape(Rectangle())
-}
-
-/// Icône d’un menu : le style verre ajoute sa propre marge.
-@MainActor
-private func menuIcon(_ name: String) -> some View {
-    Image(systemName: name).font(.system(size: 15, weight: .semibold)).frame(width: 18, height: 22)
 }
 
 /// Réglages audio, sous-titres et vitesse. Isolé pour ne pas clignoter pendant la lecture.
@@ -332,33 +345,22 @@ struct TrackMenu: View, Equatable {
 
     var body: some View {
         Menu {
-            Menu {
-                ForEach(audio) { track in
-                    choice(track.name, track.id == audioID) { model.selectAudio(track.id) }
-                }
+            Picker(selection: Binding(get: { audioID }, set: { model.selectAudio($0) })) {
+                ForEach(audio) { Text($0.name).tag($0.id) }
             } label: { Label("Audio", systemImage: "waveform") }
-            Menu {
-                choice("Aucun", subtitleID < 0) { model.selectSubtitle(-1) }
-                ForEach(subtitles) { track in
-                    choice(track.name, track.id == subtitleID) { model.selectSubtitle(track.id) }
-                }
+            .pickerStyle(.menu)
+            Picker(selection: Binding(get: { subtitleID }, set: { model.selectSubtitle($0) })) {
+                Text("Aucun").tag(-1)
+                ForEach(subtitles) { Text($0.name).tag($0.id) }
             } label: { Label("Sous-titres", systemImage: "captions.bubble") }
-            Menu {
-                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { value in
-                    choice("\(value.formatted())×", value == rate) { model.setRate(value) }
-                }
+            .pickerStyle(.menu)
+            Picker(selection: Binding(get: { rate }, set: { model.setRate($0) })) {
+                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { Text("\($0.formatted())×").tag($0) }
             } label: { Label("Vitesse", systemImage: "speedometer") }
-        } label: { menuIcon("gearshape.fill") }
+            .pickerStyle(.menu)
+        } label: { Image(systemName: "gearshape.fill") }
         .menuStyle(.button)
-        .glassCircle()
-        .controlSize(.small)
-    }
-
-    @ViewBuilder
-    private func choice(_ name: String, _ selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            if selected { Label(name, systemImage: "checkmark") } else { Text(name) }
-        }
+        .buttonStyle(GlassCircleStyle())
     }
 }
 
@@ -374,15 +376,59 @@ struct PlaylistMenu: View, Equatable {
 
     var body: some View {
         Menu {
-            ForEach(files) { file in
-                Button { select(file) } label: {
-                    if file.path == current.path { Label(file.name, systemImage: "checkmark") } else { Text(file.name) }
-                }
+            Picker("Dans ce dossier", selection: Binding(get: { current.path }, set: { path in
+                if path != current.path, let file = files.first(where: { $0.path == path }) { select(file) }
+            })) {
+                ForEach(files) { Text($0.name).tag($0.path) }
             }
-        } label: { menuIcon("list.and.film") }
+        } label: { Image(systemName: "list.and.film") }
         .menuStyle(.button)
-        .glassCircle()
-        .controlSize(.small)
+        .buttonStyle(GlassCircleStyle())
+    }
+}
+
+/// Gestes sur l’image : appuis simples, doubles et longs.
+struct PlayerGestures: UIViewRepresentable {
+    let tap: () -> Void
+    let doubleTap: (_ right: Bool) -> Void
+    let hold: (_ state: UIGestureRecognizer.State, _ offset: CGSize, _ width: CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let twice = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.twice(_:)))
+        twice.numberOfTapsRequired = 2
+        let once = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.once))
+        once.require(toFail: twice)
+        let long = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.long(_:)))
+        long.minimumPressDuration = 0.35
+        [twice, once, long].forEach { view.addGestureRecognizer($0) }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) { context.coordinator.parent = self }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: PlayerGestures
+        private var origin = CGPoint.zero
+        init(_ parent: PlayerGestures) { self.parent = parent }
+
+        @objc func once() { parent.tap() }
+
+        @objc func twice(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            parent.doubleTap(gesture.location(in: view).x > view.bounds.width / 2)
+        }
+
+        @objc func long(_ gesture: UILongPressGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            let point = gesture.location(in: view)
+            if gesture.state == .began { origin = point }
+            parent.hold(gesture.state, CGSize(width: point.x - origin.x, height: point.y - origin.y),
+                        view.bounds.width)
+        }
     }
 }
 
@@ -442,6 +488,15 @@ struct PlayerView: View {
     @State private var controls = true
     @State private var fill = false
     @State private var playlist: [RemoteFile] = []
+    // Appui long : vitesse en cours, ou position visée pendant l’avance et le recul.
+    @State private var holding = false
+    @State private var holdRate: Float = 0
+    @State private var holdStart: Double = 0
+    @State private var target: Double?
+    @State private var scrubbingHold = false
+    @State private var speedHold = false
+    // Retour visuel d’un double appui.
+    @State private var flash: (right: Bool, count: Int)?
 
     private var isAudio: Bool { ["mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma"].contains(file.ext) }
 
@@ -450,6 +505,8 @@ struct PlayerView: View {
             Color.black.ignoresSafeArea()
             VideoSurface(view: model.surface).ignoresSafeArea().allowsHitTesting(false)
             VolumeHost().frame(width: 1, height: 1).opacity(0.02).allowsHitTesting(false)
+            PlayerGestures(tap: { withAnimation { controls.toggle() } }, doubleTap: skip, hold: hold)
+                .ignoresSafeArea()
             if isAudio { Image(systemName: "music.note").font(.system(size: 90)).foregroundStyle(.secondary) }
             if let error = model.error {
                 Text(error).multilineTextAlignment(.center).padding()
@@ -462,9 +519,8 @@ struct PlayerView: View {
                 Color.black.opacity(0.3).ignoresSafeArea().allowsHitTesting(false)
                 overlay.dynamicTypeSize(...DynamicTypeSize.large)
             }
+            feedback.allowsHitTesting(false)
         }
-        .contentShape(Rectangle())
-        .onTapGesture { withAnimation { controls.toggle() } }
         .statusBarHidden(!controls)
         .preferredColorScheme(.dark)
         .task {
@@ -483,16 +539,104 @@ struct PlayerView: View {
         return model.volume <= 0.65 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"
     }
 
+    private func skip(right: Bool) {
+        model.seek(to: model.time + (right ? 10 : -10))
+        let count = (flash?.right == right ? flash?.count ?? 0 : 0) + 1
+        flash = (right, count)
+        Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if flash?.count == count && flash?.right == right { flash = nil }
+        }
+    }
+
+    private func hold(_ state: UIGestureRecognizer.State, _ offset: CGSize, _ width: CGFloat) {
+        switch state {
+        case .began:
+            holding = true
+            speedHold = false
+            scrubbingHold = false
+            holdStart = model.time
+            controls = false
+            setBoost(2)
+        case .changed:
+            guard holding else { return }
+            // La première direction nette choisit : vitesse (haut) ou avance/recul (côtés).
+            if !speedHold && !scrubbingHold {
+                if abs(offset.width) > 30 && abs(offset.width) > abs(offset.height) {
+                    scrubbingHold = true
+                    holdRate = 0
+                    model.endBoost()
+                } else if offset.height < -35 {
+                    speedHold = true
+                }
+            }
+            if scrubbingHold {
+                // Toute la largeur de l’écran = 4 minutes au maximum.
+                let moved = offset.width - (offset.width > 0 ? 30 : -30)
+                let span = min(model.duration, 240)
+                target = min(max(holdStart + Double(moved / max(width, 1)) * span, 0), model.duration)
+            } else {
+                let up = -offset.height
+                setBoost(up > 140 ? 5 : up > 90 ? 4 : up > 40 ? 3 : 2)
+            }
+        default:
+            if let target { model.seek(to: target) }
+            model.endBoost()
+            holding = false
+            holdRate = 0
+            target = nil
+        }
+    }
+
+    private func setBoost(_ value: Float) {
+        guard value != holdRate else { return }
+        holdRate = value
+        model.boost(value)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    @ViewBuilder
+    private var feedback: some View {
+        VStack {
+            if let target {
+                let delta = target - holdStart
+                badge("\(clock(target))  (\(delta < 0 ? "−" : "+")\(clock(abs(delta))))")
+            } else if holdRate > 0 {
+                badge("\(Int(holdRate))×  ▶▶")
+                if holdRate == 2 {
+                    Text("Glisse vers le haut pour accélérer, sur les côtés pour avancer")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.8)).shadow(radius: 2)
+                }
+            }
+            Spacer()
+        }
+        .padding(.top, 12)
+        if let flash {
+            HStack {
+                if flash.right { Spacer() }
+                badge(flash.right ? "+\(flash.count * 10) s  ▶▶" : "◀◀  −\(flash.count * 10) s")
+                if !flash.right { Spacer() }
+            }
+            .padding(.horizontal, 40)
+        }
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text).font(.subheadline.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .glassShape(Capsule())
+    }
+
     private var overlay: some View {
         ZStack {
-            HStack(spacing: 52) {
+            HStack(spacing: 56) {
                 Button { model.seek(to: model.time - 10) } label: { Image(systemName: "gobackward.10") }
                 Button { model.toggle() } label: {
-                    Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 36)).frame(width: 44)
+                    Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 46)).frame(width: 52)
                 }
                 Button { model.seek(to: model.time + 10) } label: { Image(systemName: "goforward.10") }
             }
-            .font(.system(size: 25))
+            .font(.system(size: 30))
             VStack {
                 topBar
                 Spacer()
@@ -507,18 +651,17 @@ struct PlayerView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button { dismiss() } label: { icon("xmark") }
-                .buttonStyle(.plain)
-                .glassShape(Circle())
+            Button { dismiss() } label: { Image(systemName: "xmark") }
+                .buttonStyle(GlassCircleStyle())
             HStack(spacing: 0) {
                 Button {
                     fill.toggle()
                     model.setFill(fill)
                 } label: {
-                    icon(fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    capsuleIcon(fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 }
                 if !isAudio {
-                    Button { model.surface.startPiP() } label: { icon("pip.enter") }
+                    Button { model.surface.startPiP() } label: { capsuleIcon("pip.enter") }
                         .disabled(!model.pipReady)
                         .opacity(model.pipReady ? 1 : 0.4)
                 }
@@ -531,20 +674,26 @@ struct PlayerView: View {
                 Text("\(Int((model.volume * 100).rounded())) %").font(.caption.monospacedDigit()).frame(width: 40)
                 VolumeBar(value: model.volume) { model.setVolume($0) }
                 Button { model.toggleMute() } label: {
-                    Image(systemName: volumeIcon).font(.system(size: 14, weight: .semibold))
-                        .frame(width: 22, height: 30)
+                    Image(systemName: volumeIcon).font(.system(size: 15, weight: .semibold))
+                        .frame(width: 24, height: buttonSide)
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
-            .frame(width: 180, height: 36)
+            .frame(width: 190, height: buttonSide)
             .glassShape(Capsule())
         }
     }
 
+    private func capsuleIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 16, weight: .semibold))
+            .frame(width: 42, height: buttonSide)
+            .contentShape(Rectangle())
+    }
+
     private var bottomBar: some View {
         VStack(spacing: 2) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text((file.name as NSString).deletingPathExtension)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1).truncationMode(.middle)
@@ -552,7 +701,10 @@ struct PlayerView: View {
                 TrackMenu(model: model, audio: model.audioTracks, subtitles: model.subtitleTracks,
                           audioID: model.audioID, subtitleID: model.subtitleID, rate: model.rate)
                     .equatable()
-                RoutePicker().frame(width: 22, height: 22).padding(7).glassShape(Circle())
+                // Le sélecteur AirPlay du système, posé sur un rond de même taille que les autres.
+                Button {} label: { Image(systemName: "airplayaudio") }
+                    .buttonStyle(GlassCircleStyle())
+                    .overlay { RoutePicker().opacity(0.02) }
                 PlaylistMenu(files: playlist, current: file, select: select).equatable()
             }
             ProgressBar(time: model.time, duration: model.duration, buffered: model.time + model.ahead) {

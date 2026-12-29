@@ -62,9 +62,9 @@ extension Binding {
     }
 }
 
-struct LocalFile: Identifiable {
-    let url: URL
-    var id: URL { url }
+struct SharedFiles: Identifiable {
+    let urls: [URL]
+    var id: [URL] { urls }
 }
 
 let mediaExtensions: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mpg", "mpeg",
@@ -75,7 +75,7 @@ let mediaExtensions: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "wmv", "f
 final class Opener: ObservableObject {
     @Published var video: RemoteFile?
     @Published var preview: URL?
-    @Published var share: LocalFile?
+    @Published var share: SharedFiles?
     @Published var progress: Double?
     @Published var error: String?
     private var task: Task<Void, Never>?
@@ -90,7 +90,7 @@ final class Opener: ObservableObject {
         task?.cancel()
         // Déjà sur l’appareil : rien à télécharger.
         if let local = OfflineStore.shared.localURL(file), export || !text.contains(file.ext) {
-            if export { share = LocalFile(url: local) } else { preview = local }
+            if export { share = SharedFiles(urls: [local]) } else { preview = local }
             return
         }
         progress = 0
@@ -111,7 +111,43 @@ final class Opener: ObservableObject {
                 }
                 try Task.checkCancellation()
                 progress = nil
-                if export { share = LocalFile(url: url) } else { preview = url }
+                if export { share = SharedFiles(urls: [url]) } else { preview = url }
+            } catch {
+                if !Task.isCancelled {
+                    progress = nil
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Télécharge plusieurs fichiers puis ouvre la feuille de partage.
+    func export(_ files: [RemoteFile]) {
+        guard !files.isEmpty else { return }
+        task?.cancel()
+        progress = 0
+        task = Task {
+            do {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("files/" + UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                var urls: [URL] = []
+                let count = Double(files.count)
+                for (index, file) in files.enumerated() {
+                    let url = folder.appendingPathComponent(file.name)
+                    if let local = OfflineStore.shared.localURL(file) {
+                        try FileManager.default.copyItem(at: local, to: url)
+                    } else {
+                        try await Self.download(file, to: url) { value in
+                            Task { @MainActor [weak self] in
+                                if self?.progress != nil { self?.progress = (Double(index) + value) / count }
+                            }
+                        }
+                    }
+                    try Task.checkCancellation()
+                    urls.append(url)
+                }
+                progress = nil
+                share = SharedFiles(urls: urls)
             } catch {
                 if !Task.isCancelled {
                     progress = nil
@@ -143,9 +179,9 @@ final class Opener: ObservableObject {
 }
 
 struct ShareSheet: UIViewControllerRepresentable {
-    let url: URL
+    let urls: [URL]
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        UIActivityViewController(activityItems: urls, applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
@@ -230,7 +266,7 @@ struct RootView: View {
             }
         }
         .quickLookPreview($opener.preview)
-        .sheet(item: $opener.share) { ShareSheet(url: $0.url) }
+        .sheet(item: $opener.share) { ShareSheet(urls: $0.urls) }
         .overlay {
             if let progress = opener.progress {
                 VStack(spacing: 16) {
