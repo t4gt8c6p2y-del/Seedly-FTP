@@ -72,8 +72,10 @@ struct FileLink: View {
 
 struct HomeView: View {
     @EnvironmentObject var favorites: Favorites
+    @EnvironmentObject var opener: Opener
     @ObservedObject var offline = OfflineStore.shared
     @AppStorage("showPath") private var showPath = false
+    @StateObject private var actions = FileActions()
 
     var body: some View {
         List {
@@ -81,8 +83,14 @@ struct HomeView: View {
                 Section("Favoris") {
                     ForEach(favorites.files) { file in
                         FileLink(file: file, showPath: showPath)
-                            .swipeActions { Button("Retirer", role: .destructive) { favorites.remove(file) } }
-                            .contextMenu { KeepToggle(file: file) }
+                            .swipeActions {
+                                Button(role: .destructive) { favorites.unfavorite(file) } label: {
+                                    Label("Retirer", systemImage: "star.slash")
+                                }
+                            }
+                            .contextMenu {
+                                FileMenu(file: file, actions: actions, favorites: favorites, opener: opener)
+                            }
                     }
                     .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
                 }
@@ -111,7 +119,11 @@ struct HomeView: View {
             }
         }
         .navigationTitle("Accueil")
-        .toolbar { if !favorites.files.isEmpty { EditButton() } }
+        .toolbar {
+            if actions.busy { ProgressView() }
+            if !favorites.files.isEmpty { EditButton() }
+        }
+        .fileDialogs(actions, favorites: favorites)
     }
 }
 
@@ -149,13 +161,9 @@ struct BrowserView: View {
     @State private var folder = ""
     @State private var search = ""
     @State private var busy = false
-    @State private var error: String?
-    @State private var renaming: RemoteFile?
-    @State private var moving: RemoteFile?
-    @State private var deleting: RemoteFile?
     @State private var creating = false
     @State private var importing = false
-    @State private var newName = ""
+    @StateObject private var actions = FileActions()
 
     private var shown: [RemoteFile] {
         files.filter {
@@ -180,23 +188,9 @@ struct BrowserView: View {
                 }.tint(.yellow)
             }
             .swipeActions(allowsFullSwipe: false) {
-                Button { deleting = file } label: { Label("Supprimer", systemImage: "trash") }.tint(.red)
+                Button { actions.deleting = file } label: { Label("Supprimer", systemImage: "trash") }.tint(.red)
             }
-            .contextMenu { menu(file) }
-    }
-
-    @ViewBuilder
-    private func menu(_ file: RemoteFile) -> some View {
-        Button { favorites.toggle(file) } label: {
-            Label(favorites.contains(file) ? "Retirer des favoris" : "Ajouter aux favoris", systemImage: "star")
-        }
-        if !file.isDirectory {
-            Button { opener.fetch(file, export: true) } label: { Label("Télécharger", systemImage: "square.and.arrow.down") }
-        }
-        KeepToggle(file: file)
-        Button { newName = file.name; renaming = file } label: { Label("Renommer", systemImage: "pencil") }
-        Button { moving = file } label: { Label("Déplacer", systemImage: "folder") }
-        Button(role: .destructive) { deleting = file } label: { Label("Supprimer", systemImage: "trash") }
+            .contextMenu { FileMenu(file: file, actions: actions, favorites: favorites, opener: opener) }
     }
 
     private var chosen: [RemoteFile] { files.filter { selection.contains($0.id) } }
@@ -204,24 +198,6 @@ struct BrowserView: View {
     private func endSelection() {
         selecting = false
         selection = []
-    }
-
-    /// Déplace sans jamais écraser un élément du même nom.
-    private func move(_ items: [RemoteFile], into destination: String) {
-        let moves = items.map { (file: $0, target: joinPath(destination, $0.name)) }.filter { $0.target != $0.file.path }
-        guard !moves.isEmpty else { return }
-        act { session in
-            let taken = Set(try await session.list(destination).map(\.name))
-            if let conflict = moves.first(where: { taken.contains($0.file.name) }) {
-                throw FTPError("« \(conflict.file.name) » existe déjà dans ce dossier.")
-            }
-            for move in moves { try await session.rename(move.file.path, to: move.target) }
-        } then: {
-            for move in moves {
-                favorites.move(move.file, to: move.target)
-                OfflineStore.shared.moved(move.file, to: move.target)
-            }
-        }
     }
 
     @ToolbarContentBuilder
@@ -234,11 +210,12 @@ struct BrowserView: View {
         }
         ToolbarItem(placement: .topBarTrailing) { Button("Terminé") { endSelection() }.fontWeight(.semibold) }
         ToolbarItemGroup(placement: .bottomBar) {
+            // Si tout est déjà en favori, le bouton retire : étoile barrée.
+            let starred = !selection.isEmpty && chosen.allSatisfy { favorites.contains($0) }
             Button {
-                let all = chosen.allSatisfy { favorites.contains($0) }
-                for file in chosen where all || !favorites.contains(file) { favorites.toggle(file) }
+                for file in chosen where starred || !favorites.contains(file) { favorites.toggle(file) }
                 endSelection()
-            } label: { Image(systemName: "star") }
+            } label: { Image(systemName: starred ? "star.slash" : "star") }
             .disabled(selection.isEmpty)
             Spacer()
             Button {
@@ -292,7 +269,7 @@ struct BrowserView: View {
         }
         .overlay {
             if busy && files.isEmpty { ProgressView() }
-            else if items.isEmpty && search.isEmpty && !busy && error == nil {
+            else if items.isEmpty && search.isEmpty && !busy && actions.error == nil {
                 ContentUnavailableView("Dossier vide", systemImage: "folder")
             }
         }
@@ -303,7 +280,7 @@ struct BrowserView: View {
         .environment(\.editMode, .constant(selecting ? .active : .inactive))
         .navigationTitle(heading)
         .navigationBarBackButtonHidden(selecting)
-        .toolbar(selecting ? .hidden : .visible, for: .tabBar)
+        .background(TabBarVisibility(hidden: selecting))
         .searchable(text: $search, prompt: "Rechercher dans ce dossier")
         .refreshable { await load() }
         .task { await load() }
@@ -312,11 +289,11 @@ struct BrowserView: View {
                 selectionBar
             } else {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if busy && !files.isEmpty { ProgressView() }
+                    if (busy || actions.busy) && !files.isEmpty { ProgressView() }
                                 Menu {
                         Button { selecting = true } label: { Label("Sélectionner", systemImage: "checkmark.circle") }
                             .disabled(files.isEmpty)
-                        Button { newName = ""; creating = true } label: { Label("Nouveau dossier", systemImage: "folder.badge.plus") }
+                        Button { actions.newName = ""; creating = true } label: { Label("Nouveau dossier", systemImage: "folder.badge.plus") }
                         Button { importing = true } label: { Label("Envoyer un fichier", systemImage: "square.and.arrow.up") }
                         Toggle(isOn: $showHidden) { Label("Éléments cachés", systemImage: "eye") }
                         Picker("Trier par", selection: $sort) {
@@ -334,7 +311,7 @@ struct BrowserView: View {
             NavigationStack {
                 FolderPicker(server: server, path: "", title: "Déplacer vers", cancel: { movingMany = false }) { destination in
                     movingMany = false
-                    move(chosen, into: destination)
+                    actions.move(chosen, into: destination, favorites: favorites)
                     endSelection()
                 }
             }
@@ -343,11 +320,7 @@ struct BrowserView: View {
             Button("Supprimer", role: .destructive) {
                 let items = chosen
                 endSelection()
-                act { session in
-                    for file in items { try await session.delete(file) }
-                } then: {
-                    for file in items { favorites.remove(file) }
-                }
+                actions.delete(items, favorites: favorites)
             }
             Button("Annuler", role: .cancel) {}
         } message: {
@@ -358,59 +331,29 @@ struct BrowserView: View {
     var body: some View {
         batchActions
         .alert("Nouveau dossier", isPresented: $creating) {
-            TextField("Nom", text: $newName)
+            TextField("Nom", text: $actions.newName)
             Button("Créer") {
-                let target = joinPath(folder, newName)
-                if !newName.isEmpty { act { try await $0.makeDirectory(target) } }
+                let name = actions.newName
+                let target = joinPath(folder, name)
+                if !name.isEmpty { actions.run(on: server.id) { try await $0.makeDirectory(target) } }
             }
             Button("Annuler", role: .cancel) {}
         }
-        .alert("Renommer", isPresented: $renaming.isPresent(), presenting: renaming) { file in
-            TextField("Nom", text: $newName)
-            Button("Renommer") {
-                let target = joinPath(file.parent, newName)
-                if !newName.isEmpty && !newName.contains("/") && target != file.path { move(file, to: target) }
-            }
-            Button("Annuler", role: .cancel) {}
-        }
-        .alert("Supprimer ?", isPresented: $deleting.isPresent(), presenting: deleting) { file in
-            Button("Supprimer", role: .destructive) {
-                act { try await $0.delete(file) } then: { favorites.remove(file) }
-            }
-            Button("Annuler", role: .cancel) {}
-        } message: { file in
-            Text(file.isDirectory ? "Le dossier « \(file.name) » et tout son contenu seront effacés de la seedbox." : "« \(file.name) » sera effacé de la seedbox.")
-        }
-        .alert("Erreur", isPresented: $error.isPresent()) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(error ?? "") }
-        .sheet(item: $moving) { file in
-            NavigationStack {
-                FolderPicker(server: server, path: "", title: "Déplacer vers", cancel: { moving = nil }) { destination in
-                    moving = nil
-                    move([file], into: destination)
-                }
-            }
-        }
+        // Renommer, déplacer, supprimer et erreurs : communs avec les favoris.
+        .fileDialogs(actions, favorites: favorites)
+        .onChange(of: actions.revision) { Task { await load() } }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
             guard case .success(let url) = result else { return }
             let target = joinPath(folder, url.lastPathComponent)
             if files.contains(where: { $0.path == target }) {
-                error = "Un fichier porte déjà ce nom ici."
+                actions.error = "Un fichier porte déjà ce nom ici."
                 return
             }
-            act { session in
+            actions.run(on: server.id) { session in
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 try await session.upload(url, to: target)
             }
-        }
-    }
-
-    private func move(_ file: RemoteFile, to target: String) {
-        act { try await $0.rename(file.path, to: target) } then: {
-            favorites.move(file, to: target)
-            OfflineStore.shared.moved(file, to: target)
         }
     }
 
@@ -439,20 +382,7 @@ struct BrowserView: View {
         } catch {
             // Dossier conservé sur l’appareil : la liste enregistrée suffit hors ligne.
             let offline = !files.isEmpty && OfflineStore.shared.covers(server.id, folder)
-            if !Task.isCancelled && !offline { self.error = error.localizedDescription }
-        }
-    }
-
-    private func act(_ work: @escaping (FTPSession) async throws -> Void, then: @escaping () -> Void = {}) {
-        Task {
-            busy = true
-            do {
-                try await FTPSession.use(server, lane: .browse) { try await work($0) }
-                then()
-            } catch {
-                self.error = error.localizedDescription
-            }
-            await load()
+            if !Task.isCancelled && !offline { actions.error = error.localizedDescription }
         }
     }
 }
@@ -538,4 +468,40 @@ struct SettingsView: View {
         }
         .navigationTitle("Réglages")
     }
+}
+
+/// Masque la barre d’onglets directement avec UIKit : le réglage SwiftUI restait sans effet
+/// dans les sous-dossiers, et les boutons de sélection passaient dessous.
+struct TabBarVisibility: UIViewControllerRepresentable {
+    let hidden: Bool
+
+    final class Controller: UIViewController {
+        private var hidden = false
+
+        func update(_ value: Bool) {
+            guard value != hidden else { return }
+            hidden = value
+            apply(value)
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if hidden { apply(true) }
+        }
+
+        // La barre revient toujours quand on quitte l’écran.
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if hidden { apply(false) }
+        }
+
+        private func apply(_ value: Bool) {
+            guard let tabs = tabBarController else { return }
+            if #available(iOS 18.0, *) { tabs.setTabBarHidden(value, animated: true) }
+            else { tabs.tabBar.isHidden = value }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.update(hidden) }
 }

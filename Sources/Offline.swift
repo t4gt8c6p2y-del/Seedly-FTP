@@ -89,6 +89,16 @@ final class OfflineStore: ObservableObject {
     }
 
     func moved(_ file: RemoteFile, to new: String) {
+        // Renommé à l’intérieur d’un dossier conservé : la copie suit, pour rester lue sur l’appareil.
+        if let pin = pin(covering: file), pin.file.path != file.path, new.hasPrefix(pin.file.path + "/") {
+            let root = documents.appendingPathComponent(pin.local)
+            let skip = pin.file.path.count + 1
+            let source = root.appendingPathComponent(String(file.path.dropFirst(skip)))
+            let target = root.appendingPathComponent(String(new.dropFirst(skip)))
+            try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            try? FileManager.default.moveItem(at: source, to: target)
+        }
         for i in pins.indices where pins[i].file.server == file.server {
             let path = pins[i].file.path
             if path == file.path || path.hasPrefix(file.path + "/") {

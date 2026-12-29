@@ -26,6 +26,6 @@ workflows:
           # Retire les symboles inutiles à l'exécution (surtout ceux de VLC).
           xcrun strip -S -x Payload/Seedbox.app/Seedbox Payload/Seedbox.app/Frameworks/VLCKit.framework/VLCKit || true
           du -sh Payload
-          zip -qry -9 Seedbox.ipa Payload
+          zip -qry -9 Seedly-FTP.ipa Payload
     artifacts:
-      - Seedbox.ipa
+      - Seedly-FTP.ipa

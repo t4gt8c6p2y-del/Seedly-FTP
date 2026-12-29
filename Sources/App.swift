@@ -36,8 +36,11 @@ final class Favorites: ObservableObject {
     }
     func contains(_ file: RemoteFile) -> Bool { files.contains { $0.id == file.id } }
     func toggle(_ file: RemoteFile) {
-        if contains(file) { remove(file) } else { files.append(file) }
+        if contains(file) { unfavorite(file) } else { files.append(file) }
     }
+    /// Retire seulement cet élément : les favoris rangés dans un dossier restent.
+    func unfavorite(_ file: RemoteFile) { files.removeAll { $0.id == file.id } }
+    /// Élément effacé de la seedbox : lui et son contenu sortent des favoris.
     func remove(_ file: RemoteFile) {
         files.removeAll { $0.server == file.server && ($0.path == file.path || $0.path.hasPrefix(file.path + "/")) }
     }
@@ -89,11 +92,13 @@ final class Opener: ObservableObject {
     func fetch(_ file: RemoteFile, export: Bool) {
         task?.cancel()
         // Déjà sur l’appareil : rien à télécharger.
-        if let local = OfflineStore.shared.localURL(file), export || !text.contains(file.ext) {
+        let local = OfflineStore.shared.localURL(file)
+        if let local, export || !text.contains(file.ext) {
             if export { share = SharedFiles(urls: [local]) } else { preview = local }
             return
         }
-        progress = 0
+        // Copie locale : pas de fenêtre « Téléchargement… ».
+        progress = local == nil ? 0 : nil
         task = Task {
             do {
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("files/" + UUID().uuidString)
@@ -125,7 +130,7 @@ final class Opener: ObservableObject {
     func export(_ files: [RemoteFile]) {
         guard !files.isEmpty else { return }
         task?.cancel()
-        progress = 0
+        progress = files.allSatisfy({ OfflineStore.shared.localURL($0) != nil }) ? nil : 0
         task = Task {
             do {
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("files/" + UUID().uuidString)

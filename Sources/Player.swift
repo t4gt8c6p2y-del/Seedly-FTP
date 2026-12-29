@@ -25,6 +25,8 @@ final class PlayerModel: ObservableObject {
     @Published var audioID = -1
     @Published var subtitleID = -1
     @Published var rate: Float = 1
+    /// Vrai quand la lecture vient de la copie sur l’appareil.
+    @Published private(set) var local = false
 
     private var media: VLCMedia?
     private var cache: StreamCache?
@@ -34,7 +36,6 @@ final class PlayerModel: ObservableObject {
     private var subtitle: URL?
     private var key = ""
     private var closed = false
-    private var local = false
     private var volumeSet = Date.distantPast
     private var seekedAt = Date.distantPast
     var scrubbing = false
@@ -713,7 +714,9 @@ struct PlayerView: View {
             HStack {
                 Text(clock(model.time))
                 Spacer()
-                if showBuffer { Text("\(clock(model.ahead)) prétéléchargé à l’avance") }
+                if showBuffer {
+                    Text(model.local ? "Téléchargé sur l’appareil" : "\(clock(model.ahead)) prétéléchargé à l’avance")
+                }
                 Spacer()
                 // Un appui : temps restant ou durée totale.
                 Button { showTotal.toggle() } label: {
