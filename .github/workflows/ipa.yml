@@ -10,20 +10,23 @@ jobs:
       - uses: actions/checkout@v5
       - run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - run: brew install xcodegen
+      - name: Télécharger VLCKit 4
+        run: sh get_vlckit.sh
       - run: xcodegen generate
-      - run: pod install
       - name: Compiler sans signature
         run: |
           set -o pipefail
-          xcodebuild -workspace Seedbox.xcworkspace -scheme Seedbox -configuration Release \
+          xcodebuild -project Seedbox.xcodeproj -scheme Seedbox -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
       - name: Créer l'IPA
         run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Seedbox.app Payload/
-          zip -qry Seedbox.ipa Payload
+          # Retire les symboles inutiles à l'exécution (surtout ceux de VLC).
+          xcrun strip -S -x Payload/Seedbox.app/Seedbox Payload/Seedbox.app/Frameworks/VLCKit.framework/VLCKit || true
+          zip -qry -9 Seedly-FTP.ipa Payload
       - uses: actions/upload-artifact@v6
         with:
-          name: Seedbox-ipa
-          path: Seedbox.ipa
+          name: Seedly-FTP
+          path: Seedly-FTP.ipa
