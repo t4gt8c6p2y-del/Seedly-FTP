@@ -40,12 +40,21 @@ final class OfflineStore: ObservableObject {
 
     /// Copie complète présente sur l’appareil.
     func localURL(_ file: RemoteFile) -> URL? {
-        guard !file.isDirectory, let pin = pin(covering: file) else { return nil }
-        var target = documents.appendingPathComponent(pin.local)
-        if file.path != pin.file.path {
-            target.appendPathComponent(String(file.path.dropFirst(pin.file.path.count + 1)))
+        guard !file.isDirectory else { return nil }
+        // Couvert à la fois par lui-même et par un dossier : quel que soit l’ordre, la copie présente gagne.
+        for pin in pins where pin.file.server == file.server
+            && (file.path == pin.file.path || file.path.hasPrefix(pin.file.path + "/")) {
+            var target = documents.appendingPathComponent(pin.local)
+            if file.path != pin.file.path {
+                target.appendPathComponent(String(file.path.dropFirst(pin.file.path.count + 1)))
+            }
+            if FileManager.default.fileExists(atPath: target.path) { return target }
         }
-        return FileManager.default.fileExists(atPath: target.path) ? target : nil
+        return nil
+    }
+
+    func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        pins.move(fromOffsets: source, toOffset: destination)
     }
 
     func keep(_ file: RemoteFile) {
@@ -90,7 +99,8 @@ final class OfflineStore: ObservableObject {
 
     func moved(_ file: RemoteFile, to new: String) {
         // Renommé à l’intérieur d’un dossier conservé : la copie suit, pour rester lue sur l’appareil.
-        if let pin = pin(covering: file), pin.file.path != file.path, new.hasPrefix(pin.file.path + "/") {
+        for pin in pins where pin.file.server == file.server
+            && file.path.hasPrefix(pin.file.path + "/") && new.hasPrefix(pin.file.path + "/") {
             let root = documents.appendingPathComponent(pin.local)
             let skip = pin.file.path.count + 1
             let source = root.appendingPathComponent(String(file.path.dropFirst(skip)))

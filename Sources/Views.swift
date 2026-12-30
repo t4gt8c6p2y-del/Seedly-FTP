@@ -6,7 +6,7 @@ struct FileRow: View {
     var showPath = false
     @ObservedObject var offline = OfflineStore.shared
     @ObservedObject var tags = TagStore.shared
-    @AppStorage("tagsEnabled") private var tagsEnabled = true
+    @AppStorage("tagColors") private var tagColors = true
 
     // Couleur nil : celle choisie dans les réglages.
     private var icon: (String, Color?) {
@@ -35,7 +35,7 @@ struct FileRow: View {
     var body: some View {
         HStack(spacing: 14) {
             // Le tag l’emporte sur la couleur de l’app et sur celle du type de fichier.
-            let color = (tagsEnabled ? tags.tag(of: file)?.color : nil) ?? icon.1
+            let color = (tagColors ? tags.tag(of: file)?.color : nil) ?? icon.1
             Image(systemName: icon.0).font(.title2).foregroundStyle(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.tint)).frame(width: 30)
             VStack(alignment: .leading, spacing: 3) {
                 Text(file.name).lineLimit(2).foregroundStyle(.primary)
@@ -94,17 +94,27 @@ extension View {
     }
 }
 
+extension NavigationPath {
+    /// Ouvre le dossier qui contient l’élément, qui y sera surligné.
+    mutating func reveal(_ file: RemoteFile) {
+        guard let server = Server.find(file.server) else { return }
+        let name = (file.parent as NSString).lastPathComponent
+        append(Route(server: server.id, path: file.parent,
+                     title: name.isEmpty || name == "/" ? server.title : name, highlight: file.id))
+    }
+}
+
 struct HomeView: View {
-    @Binding var path: [Route]
+    @Binding var path: NavigationPath
     @EnvironmentObject var favorites: Favorites
     @EnvironmentObject var opener: Opener
     @ObservedObject var offline = OfflineStore.shared
     @ObservedObject var tags = TagStore.shared
     @AppStorage("showPath") private var showPath = false
-    @AppStorage("tagsEnabled") private var tagsEnabled = true
-    @AppStorage("openFavorites") private var openFavorites = true
-    @AppStorage("openOffline") private var openOffline = true
-    @AppStorage("openTags") private var openTags = true
+    // En @State et non en @AppStorage : sinon le pliage n’est pas animé.
+    @State private var closed = Set(UserDefaults.standard.stringArray(forKey: "closedSections") ?? [])
+    @State private var renamedTag: FileTag?
+    @State private var tagName = ""
     @StateObject private var actions = FileActions()
 
     var body: some View {
@@ -113,25 +123,24 @@ struct HomeView: View {
             offlineSection
             tagsSection
         }
-        .overlay {
-            if favorites.files.isEmpty && offline.pins.isEmpty && !tagsEnabled {
-                ContentUnavailableView("Rien pour l’instant", systemImage: "star",
-                    description: Text("Dans Fichiers, glisse un élément vers la droite pour l’ajouter aux favoris."))
-            }
-        }
         .navigationTitle("Accueil")
         .toolbar {
             if actions.busy { ProgressView() }
-            if !favorites.files.isEmpty && openFavorites { EditButton() }
+            EditButton()
         }
         .fileDialogs(actions, favorites: favorites)
+        .alert("Nom du tag", isPresented: $renamedTag.isPresent(), presenting: renamedTag) { tag in
+            TextField(tag.name, text: $tagName)
+            Button("Renommer") { tags.rename(tag, to: tagName) }
+            Button("Annuler", role: .cancel) {}
+        }
     }
 
     @ViewBuilder
     private var favoritesSection: some View {
         if !favorites.files.isEmpty {
             Section {
-                if openFavorites {
+                if !closed.contains("favorites") {
                     ForEach(favorites.files) { file in
                         FileLink(file: file, showPath: showPath)
                             .swipeActions {
@@ -143,7 +152,7 @@ struct HomeView: View {
                     }
                     .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
                 }
-            } header: { header("Favoris", open: $openFavorites) }
+            } header: { header("Favoris", key: "favorites") }
         }
     }
 
@@ -151,7 +160,7 @@ struct HomeView: View {
     private var offlineSection: some View {
         if !offline.pins.isEmpty {
             Section {
-                if openOffline {
+                if !closed.contains("offline") {
                     ForEach(offline.pins) { pin in
                         VStack(alignment: .leading, spacing: 4) {
                             FileLink(file: pin.file)
@@ -164,69 +173,90 @@ struct HomeView: View {
                         }
                         .contextMenu { menu(pin.file) }
                     }
+                    .onMove { offline.move(fromOffsets: $0, toOffset: $1) }
                 }
-            } header: { header("Sur l’appareil", open: $openOffline) }
+            } header: { header("Sur l’appareil", key: "offline") }
         }
     }
 
-    @ViewBuilder
     private var tagsSection: some View {
-        if tagsEnabled {
-            Section {
-                if openTags {
-                    ForEach(FileTag.allCases) { tag in group(tag) }
-                }
-            } header: { header("Tags", open: $openTags) } footer: {
-                if openTags && tags.items.isEmpty {
-                    Text("Reste appuyé sur un fichier ou un dossier pour lui donner un tag.")
-                }
+        Section {
+            if !closed.contains("tags") {
+                ForEach(tags.order) { tag in tagFolder(tag) }
+                    .onMove { tags.moveTags(fromOffsets: $0, toOffset: $1) }
             }
+        } header: { header("Tags", key: "tags") }
+    }
+
+    private func tagFolder(_ tag: FileTag) -> some View {
+        NavigationLink(value: tag) {
+            HStack(spacing: 14) {
+                Image(systemName: "folder.fill").font(.title2).foregroundStyle(tag.color).frame(width: 30)
+                Text(tags.title(tag))
+                Spacer()
+                Text("\(tags.files(tag).count)").foregroundStyle(.secondary)
+            }
+        }
+        .contextMenu {
+            Button { tagName = tags.title(tag); renamedTag = tag } label: { Label("Renommer", systemImage: "pencil") }
         }
     }
 
     /// En-tête de catégorie : un appui la plie ou la déplie.
-    private func header(_ title: String, open: Binding<Bool>) -> some View {
-        Button { withAnimation(.snappy) { open.wrappedValue.toggle() } } label: {
+    private func header(_ title: String, key: String) -> some View {
+        Button {
+            withAnimation(.snappy) { closed.formSymmetricDifference([key]) }
+            UserDefaults.standard.set(Array(closed), forKey: "closedSections")
+        } label: {
             HStack {
                 Text(title)
                 Spacer()
-                Image(systemName: "chevron.right").rotationEffect(.degrees(open.wrappedValue ? 90 : 0))
+                Image(systemName: "chevron.right").rotationEffect(.degrees(closed.contains(key) ? 0 : 90))
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private func group(_ tag: FileTag) -> some View {
+    private func menu(_ file: RemoteFile) -> some View {
+        FileMenu(file: file, actions: actions, favorites: favorites, opener: opener, reveal: { path.reveal($0) })
+    }
+}
+
+/// Le « dossier » d’un tag : tout ce qui porte cette couleur.
+struct TagFolderView: View {
+    let tag: FileTag
+    @Binding var path: NavigationPath
+    @EnvironmentObject var favorites: Favorites
+    @EnvironmentObject var opener: Opener
+    @ObservedObject var tags = TagStore.shared
+    @AppStorage("showPath") private var showPath = false
+    @StateObject private var actions = FileActions()
+
+    var body: some View {
         let files = tags.files(tag)
-        return DisclosureGroup {
+        return List {
             ForEach(files) { file in
                 FileLink(file: file, showPath: showPath)
                     .swipeActions {
                         Button { tags.set(nil, on: file) } label: { Label("Retirer", systemImage: "tag.slash") }
                             .tint(.gray)
                     }
-                    .contextMenu { menu(file) }
-            }
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: "circle.fill").foregroundStyle(tag.color).frame(width: 30)
-                Text(tag.name)
-                Spacer()
-                Text("\(files.count)").foregroundStyle(.secondary)
+                    .contextMenu {
+                        FileMenu(file: file, actions: actions, favorites: favorites, opener: opener,
+                                 reveal: { path.reveal($0) })
+                    }
             }
         }
-    }
-
-    private func menu(_ file: RemoteFile) -> some View {
-        FileMenu(file: file, actions: actions, favorites: favorites, opener: opener, reveal: { reveal($0) })
-    }
-
-    private func reveal(_ file: RemoteFile) {
-        guard let server = Server.find(file.server) else { return }
-        let name = (file.parent as NSString).lastPathComponent
-        path.append(Route(server: server.id, path: file.parent,
-                          title: name.isEmpty || name == "/" ? server.title : name, highlight: file.id))
+        .overlay {
+            if files.isEmpty {
+                ContentUnavailableView("Dossier vide", systemImage: "tag",
+                    description: Text("Reste appuyé sur un fichier ou un dossier, puis choisis ce tag."))
+            }
+        }
+        .navigationTitle(tags.title(tag))
+        .navigationBarTitleDisplayMode(.inline)
+        .fileDialogs(actions, favorites: favorites)
     }
 }
 
@@ -345,10 +375,23 @@ struct BrowserView: View {
             barButton("trash", "Supprimer", role: .destructive) { deletingMany = true }
         }
         .font(.title3)
-        .frame(height: 56)
+        .frame(height: 62)
         .glassShape(Capsule())
-        .padding(.horizontal, 24)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 21)
+    }
+
+    @ViewBuilder
+    private var selectionOverlay: some View {
+        let bar = VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            if selecting { selectionBar.transition(.move(edge: .bottom).combined(with: .opacity)) }
+        }
+        if #available(iOS 26.0, *) {
+            // Comme les onglets : à 21 pt du bas de l’écran.
+            bar.padding(.bottom, 21).ignoresSafeArea(.container, edges: .bottom)
+        } else {
+            bar
+        }
     }
 
     private func barButton(_ icon: String, _ label: String, role: ButtonRole? = nil, disabled: Bool? = nil,
@@ -429,11 +472,11 @@ struct BrowserView: View {
         .navigationTitle(heading)
         .navigationBarBackButtonHidden(selecting)
         .background(TabBarVisibility(hidden: selecting))
+        // Les dernières lignes restent au-dessus de la barre.
         .safeAreaInset(edge: .bottom) {
-            if selecting {
-                selectionBar.transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            if selecting { Color.clear.frame(height: 56) }
         }
+        .overlay { selectionOverlay }
         .searchable(text: $search, prompt: "Rechercher dans ce dossier")
         .refreshable { await load() }
         .task { await load() }
@@ -582,9 +625,13 @@ struct SettingsView: View {
     @AppStorage("accent") private var accent = "indigo"
     @AppStorage("showPath") private var showPath = false
     @AppStorage("showBuffer") private var showBuffer = true
-    @AppStorage("tagsEnabled") private var tagsEnabled = true
+    @AppStorage("tagColors") private var tagColors = true
+    @State private var typing = false
+    @State private var typed = ""
 
-    private var choices: [Int] { Set([0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, window]).sorted() }
+    private static let durations = [0, 1, 2, 3, 5, 10, 15, 20, 30]
+
+    private func duration(_ minutes: Int) -> String { minutes == 0 ? "Sans limite" : "\(minutes) min" }
 
     var body: some View {
         Form {
@@ -611,12 +658,28 @@ struct SettingsView: View {
             Section("Favoris") {
                 Toggle("Afficher le chemin du dossier", isOn: $showPath)
             }
-            Section("Tags") {
-                Toggle("Tags de couleur", isOn: $tagsEnabled)
+            Section {
+                Toggle("Colorer selon le tag", isOn: $tagColors)
+            } header: { Text("Tags") } footer: {
+                Text("Les dossiers et fichiers tagués prennent la couleur de leur tag.")
             }
             Section {
-                Picker("Prétélécharger à l’avance", selection: $window) {
-                    ForEach(choices, id: \.self) { Text($0 == 0 ? "Sans limite" : "\($0) min").tag($0) }
+                LabeledContent("Prétélécharger à l’avance") {
+                    Menu {
+                        Picker("Durée", selection: $window) {
+                            ForEach(Self.durations, id: \.self) { Text(duration($0)).tag($0) }
+                        }
+                        Button { typed = ""; typing = true } label: {
+                            Label(Self.durations.contains(window) ? "Manuel…" : "Manuel (\(window) min)…",
+                                  systemImage: Self.durations.contains(window) ? "pencil" : "checkmark")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(duration(window))
+                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        }
+                    }
+                    .menuOrder(.fixed)
                 }
                 Toggle("Afficher le prétéléchargement", isOn: $showBuffer)
             } header: { Text("Lecture") } footer: {
@@ -624,6 +687,11 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Réglages")
+        .alert("Durée en minutes", isPresented: $typing) {
+            TextField("Minutes", text: $typed).keyboardType(.numberPad)
+            Button("OK") { if let minutes = Int(typed), minutes > 0 { window = min(minutes, 600) } }
+            Button("Annuler", role: .cancel) {}
+        }
     }
 }
 

@@ -51,10 +51,31 @@ final class TagStore: ObservableObject {
     @Published private(set) var items: [String: Item] {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(items), forKey: "tags") }
     }
+    @Published private(set) var names: [String: String] {
+        didSet { UserDefaults.standard.set(names, forKey: "tagNames") }
+    }
+    @Published private(set) var order: [FileTag] {
+        didSet { UserDefaults.standard.set(order.map(\.rawValue), forKey: "tagOrder") }
+    }
 
     private init() {
         let data = UserDefaults.standard.data(forKey: "tags") ?? Data()
         items = (try? JSONDecoder().decode([String: Item].self, from: data)) ?? [:]
+        names = UserDefaults.standard.dictionary(forKey: "tagNames") as? [String: String] ?? [:]
+        let saved = (UserDefaults.standard.stringArray(forKey: "tagOrder") ?? []).compactMap { FileTag(rawValue: $0) }
+        order = saved + FileTag.allCases.filter { !saved.contains($0) }
+    }
+
+    func title(_ tag: FileTag) -> String { names[tag.rawValue] ?? tag.name }
+
+    /// Un nom vide remet le nom d’origine.
+    func rename(_ tag: FileTag, to new: String) {
+        let new = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        names[tag.rawValue] = new.isEmpty || new == tag.name ? nil : new
+    }
+
+    func moveTags(fromOffsets source: IndexSet, toOffset destination: Int) {
+        order.move(fromOffsets: source, toOffset: destination)
     }
 
     func tag(of file: RemoteFile) -> FileTag? { items[file.id]?.tag }
@@ -97,8 +118,8 @@ struct TagMenu: View {
     var body: some View {
         Picker(selection: Binding(get: { store.tag(of: file) }, set: { store.set($0, on: file) })) {
             Text("Aucun").tag(FileTag?.none)
-            ForEach(FileTag.allCases) { tag in
-                Label { Text(tag.name) } icon: { Image(uiImage: tag.dot) }.tag(FileTag?.some(tag))
+            ForEach(store.order) { tag in
+                Label { Text(store.title(tag)) } icon: { Image(uiImage: tag.dot) }.tag(FileTag?.some(tag))
             }
         } label: { Label("Tag", systemImage: "tag") }
         .pickerStyle(.menu)

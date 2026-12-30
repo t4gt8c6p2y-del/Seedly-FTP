@@ -83,7 +83,6 @@ struct FileMenu: View {
     let opener: Opener
     /// Fourni depuis Accueil seulement : ouvre le dossier qui contient l’élément.
     var reveal: ((RemoteFile) -> Void)? = nil
-    @AppStorage("tagsEnabled") private var tagsEnabled = true
 
     var body: some View {
         let starred = favorites.contains(file)
@@ -94,7 +93,7 @@ struct FileMenu: View {
             Label(starred ? "Retirer des favoris" : "Ajouter aux favoris",
                   systemImage: starred ? "star.slash" : "star")
         }
-        if tagsEnabled { TagMenu(file: file) }
+        TagMenu(file: file)
         if !file.isDirectory {
             Button { opener.fetch(file, export: true) } label: { Label("Partager", systemImage: "square.and.arrow.up") }
         }
