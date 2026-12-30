@@ -5,6 +5,8 @@ struct FileRow: View {
     let file: RemoteFile
     var showPath = false
     @ObservedObject var offline = OfflineStore.shared
+    @ObservedObject var tags = TagStore.shared
+    @AppStorage("tagsEnabled") private var tagsEnabled = true
 
     // Couleur nil : celle choisie dans les réglages.
     private var icon: (String, Color?) {
@@ -32,7 +34,9 @@ struct FileRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: icon.0).font(.title2).foregroundStyle(icon.1.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.tint)).frame(width: 30)
+            // Le tag l’emporte sur la couleur de l’app et sur celle du type de fichier.
+            let color = (tagsEnabled ? tags.tag(of: file)?.color : nil) ?? icon.1
+            Image(systemName: icon.0).font(.title2).foregroundStyle(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.tint)).frame(width: 30)
             VStack(alignment: .leading, spacing: 3) {
                 Text(file.name).lineLimit(2).foregroundStyle(.primary)
                 HStack(spacing: 8) {
@@ -61,8 +65,10 @@ struct FileLink: View {
 
     var body: some View {
         if file.isDirectory {
-            if let server = Server.find(file.server) {
-                NavigationLink { BrowserView(server: server, path: file.path, title: file.name) } label: { FileRow(file: file, showPath: showPath) }
+            if let server = file.server {
+                NavigationLink(value: Route(server: server, path: file.path, title: file.name)) {
+                    FileRow(file: file, showPath: showPath)
+                }
             }
         } else {
             Button { opener.open(file) } label: { FileRow(file: file, showPath: showPath) }
@@ -70,17 +76,62 @@ struct FileLink: View {
     }
 }
 
+/// Un dossier à ouvrir, avec éventuellement l’élément à y repérer.
+struct Route: Hashable {
+    let server: UUID
+    let path: String
+    let title: String
+    var highlight: String?
+}
+
+extension View {
+    func folderDestinations() -> some View {
+        navigationDestination(for: Route.self) { route in
+            if let server = Server.find(route.server) {
+                BrowserView(server: server, path: route.path, title: route.title, highlight: route.highlight)
+            }
+        }
+    }
+}
+
 struct HomeView: View {
+    @Binding var path: [Route]
     @EnvironmentObject var favorites: Favorites
     @EnvironmentObject var opener: Opener
     @ObservedObject var offline = OfflineStore.shared
+    @ObservedObject var tags = TagStore.shared
     @AppStorage("showPath") private var showPath = false
+    @AppStorage("tagsEnabled") private var tagsEnabled = true
+    @AppStorage("openFavorites") private var openFavorites = true
+    @AppStorage("openOffline") private var openOffline = true
+    @AppStorage("openTags") private var openTags = true
     @StateObject private var actions = FileActions()
 
     var body: some View {
         List {
-            if !favorites.files.isEmpty {
-                Section("Favoris") {
+            favoritesSection
+            offlineSection
+            tagsSection
+        }
+        .overlay {
+            if favorites.files.isEmpty && offline.pins.isEmpty && !tagsEnabled {
+                ContentUnavailableView("Rien pour l’instant", systemImage: "star",
+                    description: Text("Dans Fichiers, glisse un élément vers la droite pour l’ajouter aux favoris."))
+            }
+        }
+        .navigationTitle("Accueil")
+        .toolbar {
+            if actions.busy { ProgressView() }
+            if !favorites.files.isEmpty && openFavorites { EditButton() }
+        }
+        .fileDialogs(actions, favorites: favorites)
+    }
+
+    @ViewBuilder
+    private var favoritesSection: some View {
+        if !favorites.files.isEmpty {
+            Section {
+                if openFavorites {
                     ForEach(favorites.files) { file in
                         FileLink(file: file, showPath: showPath)
                             .swipeActions {
@@ -88,15 +139,19 @@ struct HomeView: View {
                                     Label("Retirer", systemImage: "star.slash")
                                 }
                             }
-                            .contextMenu {
-                                FileMenu(file: file, actions: actions, favorites: favorites, opener: opener)
-                            }
+                            .contextMenu { menu(file) }
                     }
                     .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
                 }
-            }
-            if !offline.pins.isEmpty {
-                Section("Sur l’appareil") {
+            } header: { header("Favoris", open: $openFavorites) }
+        }
+    }
+
+    @ViewBuilder
+    private var offlineSection: some View {
+        if !offline.pins.isEmpty {
+            Section {
+                if openOffline {
                     ForEach(offline.pins) { pin in
                         VStack(alignment: .leading, spacing: 4) {
                             FileLink(file: pin.file)
@@ -107,23 +162,71 @@ struct HomeView: View {
                         .swipeActions(allowsFullSwipe: false) {
                             Button("Retirer", role: .destructive) { offline.remove(pin.file) }
                         }
-                        .contextMenu { KeepToggle(file: pin.file) }
+                        .contextMenu { menu(pin.file) }
                     }
+                }
+            } header: { header("Sur l’appareil", open: $openOffline) }
+        }
+    }
+
+    @ViewBuilder
+    private var tagsSection: some View {
+        if tagsEnabled {
+            Section {
+                if openTags {
+                    ForEach(FileTag.allCases) { tag in group(tag) }
+                }
+            } header: { header("Tags", open: $openTags) } footer: {
+                if openTags && tags.items.isEmpty {
+                    Text("Reste appuyé sur un fichier ou un dossier pour lui donner un tag.")
                 }
             }
         }
-        .overlay {
-            if favorites.files.isEmpty && offline.pins.isEmpty {
-                ContentUnavailableView("Rien pour l’instant", systemImage: "star",
-                    description: Text("Dans Fichiers, glisse un élément vers la droite pour l’ajouter aux favoris."))
+    }
+
+    /// En-tête de catégorie : un appui la plie ou la déplie.
+    private func header(_ title: String, open: Binding<Bool>) -> some View {
+        Button { withAnimation(.snappy) { open.wrappedValue.toggle() } } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                Image(systemName: "chevron.right").rotationEffect(.degrees(open.wrappedValue ? 90 : 0))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func group(_ tag: FileTag) -> some View {
+        let files = tags.files(tag)
+        return DisclosureGroup {
+            ForEach(files) { file in
+                FileLink(file: file, showPath: showPath)
+                    .swipeActions {
+                        Button { tags.set(nil, on: file) } label: { Label("Retirer", systemImage: "tag.slash") }
+                            .tint(.gray)
+                    }
+                    .contextMenu { menu(file) }
+            }
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "circle.fill").foregroundStyle(tag.color).frame(width: 30)
+                Text(tag.name)
+                Spacer()
+                Text("\(files.count)").foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("Accueil")
-        .toolbar {
-            if actions.busy { ProgressView() }
-            if !favorites.files.isEmpty { EditButton() }
-        }
-        .fileDialogs(actions, favorites: favorites)
+    }
+
+    private func menu(_ file: RemoteFile) -> some View {
+        FileMenu(file: file, actions: actions, favorites: favorites, opener: opener, reveal: { reveal($0) })
+    }
+
+    private func reveal(_ file: RemoteFile) {
+        guard let server = Server.find(file.server) else { return }
+        let name = (file.parent as NSString).lastPathComponent
+        path.append(Route(server: server.id, path: file.parent,
+                          title: name.isEmpty || name == "/" ? server.title : name, highlight: file.id))
     }
 }
 
@@ -148,8 +251,12 @@ struct BrowserView: View {
     let server: Server
     let path: String
     let title: String
+    var highlight: String? = nil
     @EnvironmentObject var favorites: Favorites
     @EnvironmentObject var opener: Opener
+    @AppStorage("accent") private var accent = "indigo"
+    @State private var flash: String?
+    @State private var revealed = false
     @AppStorage("sort") private var sort = SortOrder.name
     @AppStorage("showHidden") private var showHidden = false
     @State private var seconds: Double?
@@ -167,7 +274,7 @@ struct BrowserView: View {
 
     private var shown: [RemoteFile] {
         files.filter {
-            (showHidden || !$0.name.hasPrefix("."))
+            (showHidden || !$0.name.hasPrefix(".") || $0.id == highlight)
                 && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
         }
             .sorted { (a: RemoteFile, b: RemoteFile) -> Bool in
@@ -195,13 +302,17 @@ struct BrowserView: View {
 
     private var chosen: [RemoteFile] { files.filter { selection.contains($0.id) } }
 
-    private func endSelection() {
-        selecting = false
-        selection = []
+    private func setSelecting(_ on: Bool) {
+        withAnimation(.snappy(duration: 0.35)) {
+            selecting = on
+            selection = []
+        }
     }
 
+    private func endSelection() { setSelecting(false) }
+
     @ToolbarContentBuilder
-    private var selectionBar: some ToolbarContent {
+    private var selectionToolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             let all = !shown.isEmpty && selection.count == shown.count
             Button(all ? "Tout désélectionner" : "Tout sélectionner") {
@@ -209,35 +320,47 @@ struct BrowserView: View {
             }
         }
         ToolbarItem(placement: .topBarTrailing) { Button("Terminé") { endSelection() }.fontWeight(.semibold) }
-        ToolbarItemGroup(placement: .bottomBar) {
-            // Si tout est déjà en favori, le bouton retire : étoile barrée.
-            let starred = !selection.isEmpty && chosen.allSatisfy { favorites.contains($0) }
-            Button {
+    }
+
+    /// Actions sur la sélection : notre propre barre, qui glisse à la place des onglets.
+    private var selectionBar: some View {
+        // Si tout est déjà en favori, le bouton retire : étoile barrée.
+        let starred = !selection.isEmpty && chosen.allSatisfy { favorites.contains($0) }
+        return HStack(spacing: 0) {
+            barButton(starred ? "star.slash" : "star", "Favoris") {
                 for file in chosen where starred || !favorites.contains(file) { favorites.toggle(file) }
                 endSelection()
-            } label: { Image(systemName: starred ? "star.slash" : "star") }
-            .disabled(selection.isEmpty)
-            Spacer()
-            Button {
+            }
+            barButton("arrow.down.circle", "Conserver sur l’appareil") {
                 let store = OfflineStore.shared
                 let all = chosen.allSatisfy { store.isPinned($0) }
                 for file in chosen { if all { store.remove(file) } else { store.keep(file) } }
                 endSelection()
-            } label: { Image(systemName: "arrow.down.circle") }
-            .disabled(selection.isEmpty)
-            Spacer()
-            Button { movingMany = true } label: { Image(systemName: "folder") }
-                .disabled(selection.isEmpty)
-            Spacer()
-            Button {
+            }
+            barButton("folder", "Déplacer") { movingMany = true }
+            barButton("square.and.arrow.up", "Partager", disabled: !chosen.contains { !$0.isDirectory }) {
                 opener.export(chosen.filter { !$0.isDirectory })
                 endSelection()
-            } label: { Image(systemName: "square.and.arrow.up") }
-            .disabled(!chosen.contains { !$0.isDirectory })
-            Spacer()
-            Button(role: .destructive) { deletingMany = true } label: { Image(systemName: "trash") }
-                .disabled(selection.isEmpty)
+            }
+            barButton("trash", "Supprimer", role: .destructive) { deletingMany = true }
         }
+        .font(.title3)
+        .frame(height: 56)
+        .glassShape(Capsule())
+        .padding(.horizontal, 24)
+        .padding(.bottom, 8)
+    }
+
+    private func barButton(_ icon: String, _ label: String, role: ButtonRole? = nil, disabled: Bool? = nil,
+                           action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            Image(systemName: icon)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .tint(role == .destructive ? Color.red : nil)
+        .disabled(disabled ?? selection.isEmpty)
+        .accessibilityLabel(label)
     }
 
     private var heading: String {
@@ -247,10 +370,20 @@ struct BrowserView: View {
     private var table: some View {
         let items = shown // un seul tri par mise à jour de l’écran
         let latest = files.compactMap(\.date).max()
-        return List(selection: $selection) {
+        return ScrollViewReader { proxy in
+            rows(items, latest: latest)
+                .onChange(of: files, initial: true) { locate(proxy) }
+        }
+    }
+
+    private func rows(_ items: [RemoteFile], latest: Date?) -> some View {
+        return List(selection: selecting ? $selection : nil) {
             ForEach(items) { file in
                 // En sélection, un appui coche la ligne au lieu de l’ouvrir.
-                if selecting { FileRow(file: file) } else { row(file) }
+                Group {
+                    if selecting { FileRow(file: file) } else { row(file) }
+                }
+                .listRowBackground(flash == file.id ? Theme.color(accent).opacity(0.3) : nil)
             }
             if let seconds, !items.isEmpty {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -275,23 +408,43 @@ struct BrowserView: View {
         }
     }
 
+    /// « Voir dans le dossier parent » : défile jusqu’à l’élément et le surligne un instant.
+    private func locate(_ proxy: ScrollViewProxy) {
+        guard let highlight, !revealed, files.contains(where: { $0.id == highlight }) else { return }
+        revealed = true
+        Task {
+            try? await Task.sleep(nanoseconds: 350_000_000) // la liste doit d’abord s’afficher
+            withAnimation {
+                proxy.scrollTo(highlight, anchor: .center)
+                flash = highlight
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            withAnimation { flash = nil }
+        }
+    }
+
     private var list: some View {
         table
         .environment(\.editMode, .constant(selecting ? .active : .inactive))
         .navigationTitle(heading)
         .navigationBarBackButtonHidden(selecting)
         .background(TabBarVisibility(hidden: selecting))
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                selectionBar.transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .searchable(text: $search, prompt: "Rechercher dans ce dossier")
         .refreshable { await load() }
         .task { await load() }
         .toolbar {
             if selecting {
-                selectionBar
+                selectionToolbar
             } else {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if (busy || actions.busy) && !files.isEmpty { ProgressView() }
                                 Menu {
-                        Button { selecting = true } label: { Label("Sélectionner", systemImage: "checkmark.circle") }
+                        Button { setSelecting(true) } label: { Label("Sélectionner", systemImage: "checkmark.circle") }
                             .disabled(files.isEmpty)
                         Button { actions.newName = ""; creating = true } label: { Label("Nouveau dossier", systemImage: "folder.badge.plus") }
                         Button { importing = true } label: { Label("Envoyer un fichier", systemImage: "square.and.arrow.up") }
@@ -429,6 +582,7 @@ struct SettingsView: View {
     @AppStorage("accent") private var accent = "indigo"
     @AppStorage("showPath") private var showPath = false
     @AppStorage("showBuffer") private var showBuffer = true
+    @AppStorage("tagsEnabled") private var tagsEnabled = true
 
     private var choices: [Int] { Set([0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, window]).sorted() }
 
@@ -456,6 +610,9 @@ struct SettingsView: View {
             }
             Section("Favoris") {
                 Toggle("Afficher le chemin du dossier", isOn: $showPath)
+            }
+            Section("Tags") {
+                Toggle("Tags de couleur", isOn: $tagsEnabled)
             }
             Section {
                 Picker("Prétélécharger à l’avance", selection: $window) {
@@ -497,8 +654,15 @@ struct TabBarVisibility: UIViewControllerRepresentable {
 
         private func apply(_ value: Bool) {
             guard let tabs = tabBarController else { return }
-            if #available(iOS 18.0, *) { tabs.setTabBarHidden(value, animated: true) }
-            else { tabs.tabBar.isHidden = value }
+            // Après la mise à jour SwiftUI, sinon l’animation est avalée.
+            DispatchQueue.main.async {
+                if #available(iOS 18.0, *) {
+                    tabs.setTabBarHidden(value, animated: true)
+                } else {
+                    UIView.transition(with: tabs.view, duration: 0.3, options: .transitionCrossDissolve,
+                                      animations: { tabs.tabBar.isHidden = value }, completion: nil)
+                }
+            }
         }
     }
 

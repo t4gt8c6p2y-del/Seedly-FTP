@@ -247,12 +247,13 @@ struct RootView: View {
     @EnvironmentObject var opener: Opener
     @Environment(\.scenePhase) private var phase
     @AppStorage("accent") private var accent = "indigo"
+    @State private var homePath: [Route] = []
 
     var body: some View {
         TabView {
-            NavigationStack { HomeView() }
+            NavigationStack(path: $homePath) { HomeView(path: $homePath).folderDestinations() }
                 .tabItem { Label("Accueil", systemImage: "star.fill") }
-            NavigationStack { ServersView() }
+            NavigationStack { ServersView().folderDestinations() }
                 .tabItem { Label("Fichiers", systemImage: "folder.fill") }
             NavigationStack { SettingsView() }
                 .tabItem { Label("Réglages", systemImage: "gearshape.fill") }

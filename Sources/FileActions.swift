@@ -57,6 +57,7 @@ final class FileActions: ObservableObject {
             for move in moves {
                 favorites.move(move.file, to: move.target)
                 OfflineStore.shared.moved(move.file, to: move.target)
+                TagStore.shared.move(move.file, to: move.target)
             }
         }
     }
@@ -66,7 +67,10 @@ final class FileActions: ObservableObject {
         run(on: first.server) { session in
             for file in items { try await session.delete(file) }
         } then: {
-            for file in items { favorites.remove(file) }
+            for file in items {
+                favorites.remove(file)
+                TagStore.shared.remove(file)
+            }
         }
     }
 }
@@ -77,15 +81,22 @@ struct FileMenu: View {
     let actions: FileActions
     let favorites: Favorites
     let opener: Opener
+    /// Fourni depuis Accueil seulement : ouvre le dossier qui contient l’élément.
+    var reveal: ((RemoteFile) -> Void)? = nil
+    @AppStorage("tagsEnabled") private var tagsEnabled = true
 
     var body: some View {
         let starred = favorites.contains(file)
+        if let reveal {
+            Button { reveal(file) } label: { Label("Voir dans le dossier parent", systemImage: "arrow.turn.left.up") }
+        }
         Button { favorites.toggle(file) } label: {
             Label(starred ? "Retirer des favoris" : "Ajouter aux favoris",
                   systemImage: starred ? "star.slash" : "star")
         }
+        if tagsEnabled { TagMenu(file: file) }
         if !file.isDirectory {
-            Button { opener.fetch(file, export: true) } label: { Label("Télécharger", systemImage: "square.and.arrow.down") }
+            Button { opener.fetch(file, export: true) } label: { Label("Partager", systemImage: "square.and.arrow.up") }
         }
         KeepToggle(file: file)
         Button { actions.newName = file.name; actions.renaming = file } label: { Label("Renommer", systemImage: "pencil") }

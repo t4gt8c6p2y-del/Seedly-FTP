@@ -228,11 +228,12 @@ struct ServersView: View {
             Button("Supprimer", role: .destructive) {
                 favorites.removeAll(of: server.id)
                 OfflineStore.shared.removeAll(of: server.id)
+                TagStore.shared.removeAll(of: server.id)
                 store.delete(server)
             }
             Button("Annuler", role: .cancel) {}
         } message: { server in
-            Text("« \(server.title) » et ses favoris seront retirés de l’application. Les copies conservées sur l’appareil seront supprimées, rien n’est effacé sur la seedbox.")
+            Text("« \(server.title) », ses favoris et ses tags seront retirés de l’application. Les copies conservées sur l’appareil seront supprimées, rien n’est effacé sur la seedbox.")
         }
     }
 
@@ -256,9 +257,7 @@ struct ServersView: View {
     }
 
     private func row(_ server: Server) -> some View {
-        NavigationLink {
-            BrowserView(server: server, path: server.path ?? "", title: server.title)
-        } label: {
+        NavigationLink(value: Route(server: server.id, path: server.path ?? "", title: server.title)) {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(server.title)
