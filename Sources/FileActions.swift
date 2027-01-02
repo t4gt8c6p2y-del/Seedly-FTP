@@ -37,8 +37,13 @@ final class FileActions: ObservableObject {
         apply([(file: file, target: joinPath(file.parent, newName))], favorites: favorites)
     }
 
+    /// Un élément déjà contenu dans un dossier de la même sélection suit ce dossier.
+    private func topLevel(_ items: [RemoteFile]) -> [RemoteFile] {
+        items.filter { item in !items.contains { $0.isDirectory && item.path.hasPrefix($0.path + "/") } }
+    }
+
     func move(_ items: [RemoteFile], into destination: String, favorites: Favorites) {
-        apply(items.map { (file: $0, target: joinPath(destination, $0.name)) }, favorites: favorites)
+        apply(topLevel(items).map { (file: $0, target: joinPath(destination, $0.name)) }, favorites: favorites)
     }
 
     /// Déplace ou renomme sans jamais écraser un élément du même nom.
@@ -47,10 +52,13 @@ final class FileActions: ObservableObject {
         guard let first = moves.first else { return }
         let destination = (first.target as NSString).deletingLastPathComponent
         run(on: first.file.server) { session in
-            let taken = Set(try await session.list(destination).map(\.name))
+            var taken = Set(try await session.list(destination).map(\.name))
+            // insert échoue aussi quand deux éléments déplacés portent le même nom.
             for move in moves {
                 let name = (move.target as NSString).lastPathComponent
-                if taken.contains(name) { throw FTPError("« \(name) » existe déjà dans ce dossier.") }
+                if !taken.insert(name).inserted {
+                    throw FTPError("« \(name) » existe déjà dans ce dossier ou deux fois dans la sélection.")
+                }
             }
             for move in moves { try await session.rename(move.file.path, to: move.target) }
         } then: {
@@ -62,7 +70,8 @@ final class FileActions: ObservableObject {
         }
     }
 
-    func delete(_ items: [RemoteFile], favorites: Favorites) {
+    func delete(_ selected: [RemoteFile], favorites: Favorites) {
+        let items = topLevel(selected)
         guard let first = items.first else { return }
         run(on: first.server) { session in
             for file in items { try await session.delete(file) }

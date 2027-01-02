@@ -123,6 +123,9 @@ struct HomeView: View {
             offlineSection
             tagsSection
         }
+        // Ce style de liste fait glisser les lignes quand on plie ou déplie une catégorie.
+        .listStyle(.sidebar)
+        .animation(.default, value: closed)
         .navigationTitle("Accueil")
         .toolbar {
             if actions.busy { ProgressView() }
@@ -139,59 +142,53 @@ struct HomeView: View {
     @ViewBuilder
     private var favoritesSection: some View {
         if !favorites.files.isEmpty {
-            Section {
-                if !closed.contains("favorites") {
-                    ForEach(favorites.files) { file in
-                        FileLink(file: file, showPath: showPath)
-                            .swipeActions {
-                                Button(role: .destructive) { favorites.unfavorite(file) } label: {
-                                    Label("Retirer", systemImage: "star.slash")
-                                }
+            Section(isExpanded: expanded("favorites")) {
+                ForEach(favorites.files) { file in
+                    FileLink(file: file, showPath: showPath)
+                        .swipeActions {
+                            Button(role: .destructive) { favorites.unfavorite(file) } label: {
+                                Label("Retirer", systemImage: "star.slash")
                             }
-                            .contextMenu { menu(file) }
-                    }
-                    .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
+                        }
+                        .contextMenu { menu(file) }
                 }
-            } header: { header("Favoris", key: "favorites") }
+                .onMove { favorites.files.move(fromOffsets: $0, toOffset: $1) }
+            } header: { Text("Favoris") }
         }
     }
 
     @ViewBuilder
     private var offlineSection: some View {
         if !offline.pins.isEmpty {
-            Section {
-                if !closed.contains("offline") {
-                    ForEach(offline.pins) { pin in
-                        VStack(alignment: .leading, spacing: 4) {
-                            FileLink(file: pin.file)
-                            if let message = offline.errors[pin.id] {
-                                Text(message).font(.caption2).foregroundStyle(.orange)
-                            }
+            Section(isExpanded: expanded("offline")) {
+                ForEach(offline.pins) { pin in
+                    VStack(alignment: .leading, spacing: 4) {
+                        FileLink(file: pin.file)
+                        if let message = offline.errors[pin.id] {
+                            Text(message).font(.caption2).foregroundStyle(.orange)
                         }
-                        .swipeActions(allowsFullSwipe: false) {
-                            Button("Retirer", role: .destructive) { offline.remove(pin.file) }
-                        }
-                        .contextMenu { menu(pin.file) }
                     }
-                    .onMove { offline.move(fromOffsets: $0, toOffset: $1) }
+                    .swipeActions(allowsFullSwipe: false) {
+                        Button("Retirer", role: .destructive) { offline.remove(pin.file) }
+                    }
+                    .contextMenu { menu(pin.file) }
                 }
-            } header: { header("Sur l’appareil", key: "offline") }
+                .onMove { offline.move(fromOffsets: $0, toOffset: $1) }
+            } header: { Text("Sur l’appareil") }
         }
     }
 
     private var tagsSection: some View {
-        Section {
-            if !closed.contains("tags") {
-                ForEach(tags.order) { tag in tagFolder(tag) }
-                    .onMove { tags.moveTags(fromOffsets: $0, toOffset: $1) }
-            }
-        } header: { header("Tags", key: "tags") }
+        Section(isExpanded: expanded("tags")) {
+            ForEach(tags.order) { tag in tagFolder(tag) }
+                .onMove { tags.moveTags(fromOffsets: $0, toOffset: $1) }
+        } header: { Text("Tags") }
     }
 
     private func tagFolder(_ tag: FileTag) -> some View {
         NavigationLink(value: tag) {
             HStack(spacing: 14) {
-                Image(systemName: "folder.fill").font(.title2).foregroundStyle(tag.color).frame(width: 30)
+                Image(systemName: "circle.fill").foregroundStyle(tag.color).frame(width: 30)
                 Text(tags.title(tag))
                 Spacer()
                 Text("\(tags.files(tag).count)").foregroundStyle(.secondary)
@@ -202,20 +199,14 @@ struct HomeView: View {
         }
     }
 
-    /// En-tête de catégorie : un appui la plie ou la déplie.
-    private func header(_ title: String, key: String) -> some View {
-        Button {
-            withAnimation(.snappy) { closed.formSymmetricDifference([key]) }
-            UserDefaults.standard.set(Array(closed), forKey: "closedSections")
-        } label: {
-            HStack {
-                Text(title)
-                Spacer()
-                Image(systemName: "chevron.right").rotationEffect(.degrees(closed.contains(key) ? 0 : 90))
+    /// Catégorie dépliée ou non, retenue d’une fois sur l’autre.
+    private func expanded(_ key: String) -> Binding<Bool> {
+        Binding(get: { !closed.contains(key) }, set: { value in
+            withAnimation {
+                if value { closed.remove(key) } else { closed.insert(key) }
+                UserDefaults.standard.set(Array(closed), forKey: "closedSections")
             }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        })
     }
 
     private func menu(_ file: RemoteFile) -> some View {
@@ -301,12 +292,20 @@ struct BrowserView: View {
     @State private var creating = false
     @State private var importing = false
     @StateObject private var actions = FileActions()
+    @AppStorage("deepSearch") private var deepSearch = false
+    @StateObject private var crawler = SubfolderSearch()
+    @ObservedObject private var tags = TagStore.shared
+
+    /// Vrai quand la recherche porte aussi sur les sous-dossiers.
+    private var searchingDeep: Bool { deepSearch && !search.isEmpty }
+    private var searchKey: String { searchingDeep ? "\(folder)|\(showHidden)|\(search)" : "" }
+    private var candidates: [RemoteFile] {
+        if searchingDeep { return crawler.results }
+        return files.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+    }
 
     private var shown: [RemoteFile] {
-        files.filter {
-            (showHidden || !$0.name.hasPrefix(".") || $0.id == highlight)
-                && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
-        }
+        candidates.filter { showHidden || !$0.name.hasPrefix(".") || $0.id == highlight }
             .sorted { (a: RemoteFile, b: RemoteFile) -> Bool in
                 if a.isDirectory != b.isDirectory { return a.isDirectory }
                 switch sort {
@@ -318,7 +317,7 @@ struct BrowserView: View {
     }
 
     private func row(_ file: RemoteFile) -> some View {
-        FileLink(file: file)
+        FileLink(file: file, showPath: searchingDeep)
             .swipeActions(edge: .leading) {
                 Button { favorites.toggle(file) } label: {
                     Label("Favori", systemImage: favorites.contains(file) ? "star.slash" : "star")
@@ -330,7 +329,19 @@ struct BrowserView: View {
             .contextMenu { FileMenu(file: file, actions: actions, favorites: favorites, opener: opener) }
     }
 
-    private var chosen: [RemoteFile] { files.filter { selection.contains($0.id) } }
+    private var chosen: [RemoteFile] {
+        (searchingDeep ? crawler.results : files).filter { selection.contains($0.id) }
+    }
+
+    private func runSearch() {
+        crawler.search(search, in: folder.isEmpty ? path : folder, of: server, hidden: showHidden)
+    }
+
+    /// Le contenu du serveur a pu changer : on relit tout.
+    private func rescan() {
+        crawler.reset()
+        if searchingDeep { runSearch() }
+    }
 
     private func setSelecting(_ on: Bool) {
         withAnimation(.snappy(duration: 0.35)) {
@@ -357,19 +368,19 @@ struct BrowserView: View {
         // Si tout est déjà en favori, le bouton retire : étoile barrée.
         let starred = !selection.isEmpty && chosen.allSatisfy { favorites.contains($0) }
         return HStack(spacing: 0) {
-            barButton(starred ? "star.slash" : "star", "Favoris") {
-                for file in chosen where starred || !favorites.contains(file) { favorites.toggle(file) }
-                endSelection()
-            }
+            moreMenu
             barButton("arrow.down.circle", "Conserver sur l’appareil") {
                 let store = OfflineStore.shared
                 let all = chosen.allSatisfy { store.isPinned($0) }
                 for file in chosen { if all { store.remove(file) } else { store.keep(file) } }
                 endSelection()
             }
-            barButton("folder", "Déplacer") { movingMany = true }
             barButton("square.and.arrow.up", "Partager", disabled: !chosen.contains { !$0.isDirectory }) {
                 opener.export(chosen.filter { !$0.isDirectory })
+                endSelection()
+            }
+            barButton(starred ? "star.slash" : "star", "Favoris") {
+                for file in chosen where starred || !favorites.contains(file) { favorites.toggle(file) }
                 endSelection()
             }
             barButton("trash", "Supprimer", role: .destructive) { deletingMany = true }
@@ -378,6 +389,33 @@ struct BrowserView: View {
         .frame(height: 62)
         .glassShape(Capsule())
         .padding(.horizontal, 21)
+    }
+
+    /// Les actions sans bouton à elles : tag et déplacement.
+    private var moreMenu: some View {
+        Menu {
+            Menu {
+                Button("Aucun") { tagSelection(nil) }
+                ForEach(tags.order) { tag in
+                    Button { tagSelection(tag) } label: {
+                        Label { Text(tags.title(tag)) } icon: { Image(uiImage: tag.dot) }
+                    }
+                }
+            } label: { Label("Tag", systemImage: "tag") }
+            Button { movingMany = true } label: { Label("Déplacer", systemImage: "folder") }
+        } label: {
+            Image(systemName: "ellipsis")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .disabled(selection.isEmpty)
+        .accessibilityLabel("Autres actions")
+    }
+
+    private func tagSelection(_ tag: FileTag?) {
+        for file in chosen { tags.set(tag, on: file) }
+        endSelection()
     }
 
     @ViewBuilder
@@ -424,31 +462,59 @@ struct BrowserView: View {
             ForEach(items) { file in
                 // En sélection, un appui coche la ligne au lieu de l’ouvrir.
                 Group {
-                    if selecting { FileRow(file: file) } else { row(file) }
+                    if selecting { FileRow(file: file, showPath: searchingDeep) } else { row(file) }
                 }
                 .listRowBackground(flash == file.id ? Theme.color(accent).opacity(0.3) : nil)
             }
-            if let seconds, !items.isEmpty {
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    // Une seule ligne, avec le même séparateur entre chaque information.
-                    Text(([items.count == 1 ? "1 élément" : "\(items.count) éléments",
-                           "affiché en \(seconds.formatted(.number.precision(.fractionLength(1)))) s"]
-                          + (latest.map { ["dernière modification il y a \(ago($0))"] } ?? []))
-                        .joined(separator: "  ·  "))
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.6)
-                        .frame(maxWidth: .infinity)
-                }
-                .listRowSeparator(.hidden)
-                .selectionDisabled()
+            if searchingDeep {
+                searchStatus(items.count)
+            } else if let seconds, !items.isEmpty {
+                folderStatus(items.count, seconds: seconds, latest: latest)
             }
         }
         .overlay {
             if busy && files.isEmpty { ProgressView() }
+            else if searchingDeep && items.isEmpty && !crawler.scanning && crawler.text == search {
+                ContentUnavailableView.search(text: search)
+            }
             else if items.isEmpty && search.isEmpty && !busy && actions.error == nil {
                 ContentUnavailableView("Dossier vide", systemImage: "folder")
             }
         }
+    }
+
+    private func folderStatus(_ count: Int, seconds: Double, latest: Date?) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            // Une seule ligne, avec le même séparateur entre chaque information.
+            Text(([count == 1 ? "1 élément" : "\(count) éléments",
+                   "affiché en \(seconds.formatted(.number.precision(.fractionLength(1)))) s"]
+                  + (latest.map { ["dernière modification il y a \(ago($0))"] } ?? []))
+                .joined(separator: "  ·  "))
+                .font(.caption2).foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.6)
+                .frame(maxWidth: .infinity)
+        }
+        .listRowSeparator(.hidden)
+        .selectionDisabled()
+    }
+
+    private func searchStatus(_ count: Int) -> some View {
+        VStack(spacing: 4) {
+            if crawler.scanning {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Recherche dans les sous-dossiers… (\(crawler.folders) lus)")
+                }
+            } else {
+                Text(count == 1 ? "1 résultat" : "\(count) résultats")
+            }
+            if crawler.truncated { Text("Seuls les premiers résultats sont affichés : précise ta recherche.") }
+            if let note = crawler.note { Text(note) }
+        }
+        .font(.caption2).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity)
+        .listRowSeparator(.hidden)
+        .selectionDisabled()
     }
 
     /// « Voir dans le dossier parent » : défile jusqu’à l’élément et le surligne un instant.
@@ -477,8 +543,8 @@ struct BrowserView: View {
             if selecting { Color.clear.frame(height: 56) }
         }
         .overlay { selectionOverlay }
-        .searchable(text: $search, prompt: "Rechercher dans ce dossier")
-        .refreshable { await load() }
+        .searchable(text: $search, prompt: deepSearch ? "Rechercher avec les sous-dossiers" : "Rechercher dans ce dossier")
+        .refreshable { await load(); rescan() }
         .task { await load() }
         .toolbar {
             if selecting {
@@ -501,8 +567,25 @@ struct BrowserView: View {
         }
     }
 
-    private var batchActions: some View {
+    private var searched: some View {
         list
+        .task(id: searchKey) { await searchAfterTyping() }
+        .onChange(of: searchingDeep) { searchModeChanged() }
+    }
+
+    private func searchAfterTyping() async {
+        guard searchingDeep else { return }
+        try? await Task.sleep(nanoseconds: 300_000_000) // laisse finir la frappe
+        if !Task.isCancelled { runSearch() }
+    }
+
+    private func searchModeChanged() {
+        selection = []
+        if !searchingDeep && crawler.scanning { crawler.reset() }
+    }
+
+    private var batchActions: some View {
+        searched
         .sheet(isPresented: $movingMany) {
             NavigationStack {
                 FolderPicker(server: server, path: "", title: "Déplacer vers", cancel: { movingMany = false }) { destination in
@@ -537,7 +620,7 @@ struct BrowserView: View {
         }
         // Renommer, déplacer, supprimer et erreurs : communs avec les favoris.
         .fileDialogs(actions, favorites: favorites)
-        .onChange(of: actions.revision) { Task { await load() } }
+        .onChange(of: actions.revision) { Task { await load(); rescan() } }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
             guard case .success(let url) = result else { return }
             let target = joinPath(folder, url.lastPathComponent)
@@ -626,6 +709,7 @@ struct SettingsView: View {
     @AppStorage("showPath") private var showPath = false
     @AppStorage("showBuffer") private var showBuffer = true
     @AppStorage("tagColors") private var tagColors = true
+    @AppStorage("deepSearch") private var deepSearch = false
     @State private var typing = false
     @State private var typed = ""
 
@@ -657,6 +741,16 @@ struct SettingsView: View {
             }
             Section("Favoris") {
                 Toggle("Afficher le chemin du dossier", isOn: $showPath)
+            }
+            Section {
+                Picker("Rechercher", selection: $deepSearch) {
+                    Text("Dans le dossier seulement").tag(false)
+                    Text("Dossier et sous-dossiers").tag(true)
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } header: { Text("Recherche") } footer: {
+                Text("Avec les sous-dossiers, la première recherche parcourt le serveur et peut prendre un moment.")
             }
             Section {
                 Toggle("Colorer selon le tag", isOn: $tagColors)

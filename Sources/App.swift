@@ -138,7 +138,13 @@ final class Opener: ObservableObject {
                 var urls: [URL] = []
                 let count = Double(files.count)
                 for (index, file) in files.enumerated() {
-                    let url = folder.appendingPathComponent(file.name)
+                    var url = folder.appendingPathComponent(file.name)
+                    // Même nom dans deux dossiers différents : chacun son sous-dossier.
+                    if urls.contains(where: { $0.lastPathComponent == file.name }) {
+                        let other = folder.appendingPathComponent(String(index))
+                        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+                        url = other.appendingPathComponent(file.name)
+                    }
                     if let local = OfflineStore.shared.localURL(file) {
                         try FileManager.default.copyItem(at: local, to: url)
                     } else {

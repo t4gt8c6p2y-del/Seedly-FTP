@@ -26,8 +26,8 @@ enum FileTag: String, Codable, CaseIterable, Identifiable {
         case .yellow: return .yellow
         case .green: return .green
         case .blue: return .blue
-        case .purple: return .purple
-        case .pink: return .pink
+        case .purple: return Color(red: 0.55, green: 0.18, blue: 0.96)
+        case .pink: return Color(red: 1.0, green: 0.41, blue: 0.71)
         case .gray: return .gray
         }
     }
